@@ -9,6 +9,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from ..kernel.native_loader import load_native_module
+
+_NATIVE_SUB2API_PARSE = load_native_module(
+    "sms-accounts-rs", "sms_accounts_rs.sub2api_parse", "RUST_ANYTHING_UNIT_SUB2API_PARSE"
+)
+_NATIVE_NORMALIZE_SUB2API_ORIGIN = getattr(_NATIVE_SUB2API_PARSE, "_normalize_sub2api_origin", None)
+_NATIVE_PARSE_INT_LIST = getattr(_NATIVE_SUB2API_PARSE, "_parse_int_list", None)
 
 from curl_cffi import requests as curl_requests
 
@@ -680,6 +687,8 @@ def _resolve_sub2api_config(
 
 
 def _normalize_sub2api_origin(api_url: str) -> str:
+    if _NATIVE_NORMALIZE_SUB2API_ORIGIN is not None and isinstance(api_url, str):
+        return _NATIVE_NORMALIZE_SUB2API_ORIGIN(api_url)
     raw = str(api_url or "").strip().rstrip("/")
     if not raw:
         return ""
@@ -963,6 +972,12 @@ def _parse_name_list(value: Any) -> list[str]:
 
 
 def _parse_int_list(value: Any) -> list[int]:
+    if _NATIVE_PARSE_INT_LIST is not None and (
+        value is None
+        or isinstance(value, str)
+        or (isinstance(value, list) and all(isinstance(x, (str, int, float, bool, type(None))) for x in value))
+    ):
+        return _NATIVE_PARSE_INT_LIST(value)
     if value is None:
         return []
     if isinstance(value, (list, tuple)):

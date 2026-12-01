@@ -1,16 +1,7 @@
 {
   "schema": "lane_coupling.v1",
   "registration_to_payment": [],
-  "payment_to_registration": [
-    [
-      "sms_tool.payment.wire",
-      "sms_tool.sentinel"
-    ],
-    [
-      "sms_tool.paypal.extract",
-      "sms_tool.sentinel"
-    ]
-  ],
+  "payment_to_registration": [],
   "payment_importers_outside_lane": [
     "sms_tool.accounts.account_promotion",
     "sms_tool.accounts.account_recovery",
@@ -83,10 +74,6 @@
     [
       "sms_tool.cli",
       "sms_tool.commands.helpers"
-    ],
-    [
-      "sms_tool.cli",
-      "sms_tool.commands.proxy_admin"
     ]
   ],
   "registration_facade_fanout": [
@@ -118,7 +105,6 @@
     "sms_tool.registration.sentinel_tokens",
     "sms_tool.registration.state",
     "sms_tool.registration_drivers",
-    "sms_tool.registration_drivers.base",
     "sms_tool.registration_drivers.playwright",
     "sms_tool.session",
     "sms_tool.session.builder",

@@ -5,14 +5,10 @@ from __future__ import annotations
 import base64
 import html
 import imaplib
-import importlib
-import os
 import re
 import socket
 import smtplib
 import ssl
-import sys
-from pathlib import Path
 from urllib.parse import unquote, urlparse
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -22,28 +18,13 @@ from curl_cffi import requests as curl_requests
 from .outlook_imap_client import discover_imap_folders, imap_message_to_graph_shape
 from . import ports
 from typing import Any
+from ..kernel.native_loader import load_native_module
 
-
-def _load_native_gmail_html() -> Any | None:
-    mode = str(os.environ.get("RUST_ANYTHING_MODE") or "").strip().lower()
-    unit_mode = str(os.environ.get("RUST_ANYTHING_UNIT_GMAIL_HTML") or "").strip().lower()
-    if mode in {"old", "original"} or unit_mode in {"old", "original"}:
-        return None
-    pkg_dir = Path(__file__).resolve().parents[2] / "rust" / "gmail-html-rs" / "python"
-    if pkg_dir.is_dir():
-        pkg_str = str(pkg_dir)
-        if pkg_str not in sys.path:
-            sys.path.insert(0, pkg_str)
-    try:
-        return importlib.import_module("gmail_html_rs")
-    except (ImportError, OSError):
-        if mode in {"new", "rust"} or unit_mode in {"new", "rust"}:
-            raise
-        return None
-
-
-_NATIVE_GMAIL_HTML = _load_native_gmail_html()
+_NATIVE_GMAIL_HTML = load_native_module(
+    "sms-messaging-rs", "sms_messaging_rs.gmail_html", "RUST_ANYTHING_UNIT_GMAIL_HTML"
+)
 _NATIVE_HTML_TO_TEXT = getattr(_NATIVE_GMAIL_HTML, "_html_to_text", None)
+_NATIVE_PARSE_PROXY_URL = getattr(_NATIVE_GMAIL_HTML, "_parse_proxy_url", None)
 _NATIVE_SCALAR_TYPES = (str, type(None), bool, int, float)
 
 
@@ -127,7 +108,7 @@ def refresh_gmail_access_token(mailbox, cfg, proxy=None, scope_override=None):
     )
     try:
         body = response.json()
-    except Exception:
+    except (ValueError, TypeError):
         body = {"raw": response.text[:500]}
     if response.status_code != 200:
         raise RuntimeError(f"gmail token refresh failed: {body}")
@@ -207,7 +188,7 @@ def fetch_gmail_imap_messages(
     finally:
         try:
             mail.logout()
-        except Exception:
+        except (OSError, RuntimeError, imaplib.IMAP4.error):
             pass
     if messages:
         print(f"[gmail imap] fetched {len(messages)} message(s)")
@@ -275,7 +256,7 @@ def send_gmail_message(
     finally:
         try:
             server.quit()
-        except Exception:
+        except (OSError, RuntimeError, smtplib.SMTPException):
             pass
     return {
         "ok": True,
@@ -353,6 +334,8 @@ def _create_proxied_socket(host, port, proxy, timeout=30):
 
 
 def _parse_proxy_url(proxy):
+    if _NATIVE_PARSE_PROXY_URL is not None and isinstance(proxy, _NATIVE_SCALAR_TYPES):
+        return _NATIVE_PARSE_PROXY_URL(proxy)
     value = str(proxy or "").strip()
     if not value:
         raise RuntimeError("empty gmail imap proxy")
@@ -432,7 +415,7 @@ def _create_socks5_socket(host, port, proxy, timeout=30, remote_dns=True):
     except Exception:
         try:
             sock.close()
-        except Exception:
+        except OSError:
             pass
         raise
 
@@ -481,7 +464,7 @@ def _create_http_connect_socket(host, port, proxy, timeout=30):
     except Exception:
         try:
             sock.close()
-        except Exception:
+        except OSError:
             pass
         raise
 

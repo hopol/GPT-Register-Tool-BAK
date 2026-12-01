@@ -76,8 +76,14 @@ from .qualification_states import (
     qualification_label,
     qualification_state,
 )
+from ..kernel.native_loader import load_native_module
 
 logger = logging.getLogger(__name__)
+
+_NATIVE_QUALIFICATION_PARSE = load_native_module(
+    "sms-payment-rs", "sms_payment_rs.qualification_parse", "RUST_ANYTHING_UNIT_QUALIFICATION_PARSE"
+)
+_NATIVE_PARSE_METHOD_SELECTION = getattr(_NATIVE_QUALIFICATION_PARSE, "parse_method_selection", None)
 
 #: ``auto`` = every catalogue method whose country matches the exit country.
 #: Kept as the default so an operator does not have to know which method a
@@ -180,6 +186,8 @@ def parse_method_selection(value: Any) -> list[str]:
     ``auto`` (and an empty value) yields an empty list, which callers read as
     "derive from the country".
     """
+    if _NATIVE_PARSE_METHOD_SELECTION is not None and isinstance(value, str):
+        return _NATIVE_PARSE_METHOD_SELECTION(value)
     if isinstance(value, (list, tuple)):
         raw = [str(item) for item in value]
     else:

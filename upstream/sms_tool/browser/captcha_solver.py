@@ -21,8 +21,16 @@ import time
 import uuid
 from typing import Any, Callable, Optional
 from urllib.parse import quote, urlparse
+from ..kernel.native_loader import load_native_module
 
 logger = logging.getLogger(__name__)
+
+_NATIVE_CAPTCHA_CONFIG = load_native_module(
+    "sms-registration-rs", "sms_registration_rs.captcha_config", "RUST_ANYTHING_UNIT_CAPTCHA_CONFIG"
+)
+_NATIVE_EXTRACT_CAPTCHA_CONFIG = getattr(_NATIVE_CAPTCHA_CONFIG, "extract_captcha_config", None)
+_NATIVE_PLAYWRIGHT_PROXY = getattr(_NATIVE_CAPTCHA_CONFIG, "_playwright_proxy", None)
+_NATIVE_BUILD_HCAPTCHA_BRIDGE_HTML = getattr(_NATIVE_CAPTCHA_CONFIG, "_build_hcaptcha_bridge_html", None)
 
 # ──────────────────────────── constants ────────────────────────────
 
@@ -45,6 +53,8 @@ def extract_captcha_config(html: str) -> dict[str, str]:
     Searches for hCaptcha and reCAPTCHA data attributes and script variables.
     Returns dict with keys: type (hcaptcha|recaptcha), site_key, rqdata.
     """
+    if _NATIVE_EXTRACT_CAPTCHA_CONFIG is not None and isinstance(html, str):
+        return _NATIVE_EXTRACT_CAPTCHA_CONFIG(html)
     # hCaptcha data-sitekey
     m = re.search(r'data-sitekey=["\']([^"\']+)["\']', html, re.I)
     if m:
@@ -155,6 +165,16 @@ def _build_hcaptcha_bridge_html(
     4. Sends EXECUTE_HCAPTCHA_INVISIBLE to trigger solving
     5. Captures the RESPONSE_HCAPTCHA_INVISIBLE token
     """
+    if (
+        _NATIVE_BUILD_HCAPTCHA_BRIDGE_HTML is not None
+        and isinstance(frame_id, str)
+        and isinstance(wrapper_url, str)
+        and isinstance(site_key, str)
+        and isinstance(rqdata, str)
+        and isinstance(merchant_id, str)
+        and isinstance(locale, str)
+    ):
+        return _NATIVE_BUILD_HCAPTCHA_BRIDGE_HTML(frame_id, wrapper_url, site_key, rqdata, merchant_id, locale)
     init_payload = {
         "tag": "INITIALIZE_HCAPTCHA_INVISIBLE",
         "message": {"sitekey": site_key},
@@ -269,6 +289,8 @@ def _build_hcaptcha_bridge_html(
 
 def _playwright_proxy(proxy_url: str | None) -> Optional[dict]:
     """Convert a proxy URL to Playwright proxy config."""
+    if _NATIVE_PLAYWRIGHT_PROXY is not None and (proxy_url is None or isinstance(proxy_url, str)):
+        return _NATIVE_PLAYWRIGHT_PROXY(proxy_url)
     proxy_url = (proxy_url or "").strip()
     if not proxy_url:
         return None
@@ -287,7 +309,7 @@ def _playwright_proxy(proxy_url: str | None) -> Optional[dict]:
         if parsed.password:
             proxy["password"] = parsed.password
         return proxy
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         return None
 
 
@@ -447,18 +469,18 @@ def _solve_hcaptcha(
             if page is not None:
                 try:
                     page.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("captcha solver cleanup/probe ignored: %s", exc)
             if browser is not None:
                 try:
                     browser.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("captcha solver cleanup/probe ignored: %s", exc)
             if playwright_ctx is not None:
                 try:
                     playwright_ctx.stop()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("captcha solver cleanup/probe ignored: %s", exc)
             httpd.shutdown()
             httpd.server_close()
 
@@ -563,18 +585,18 @@ def _solve_recaptcha(
             if page is not None:
                 try:
                     page.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("captcha solver cleanup/probe ignored: %s", exc)
             if browser is not None:
                 try:
                     browser.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("captcha solver cleanup/probe ignored: %s", exc)
             if playwright_ctx is not None:
                 try:
                     playwright_ctx.stop()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("captcha solver cleanup/probe ignored: %s", exc)
 
 
 # ──────────────────────────── exceptions ────────────────────────────
@@ -645,8 +667,8 @@ def solve_recaptcha_on_page(
                                 }
                             ]
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("captcha solver cleanup/probe ignored: %s", exc)
 
         page = context.new_page()
 
@@ -685,8 +707,8 @@ def solve_recaptcha_on_page(
                 # List all frames
                 for f in page.frames:
                     log(f"[captcha] frame: {f.url[:100]}")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("captcha solver cleanup/probe ignored: %s", exc)
             raise CaptchaError("reCAPTCHA iframe not found on page")
 
         log("[captcha] reCAPTCHA iframe found, clicking checkbox...")
@@ -719,8 +741,8 @@ def solve_recaptcha_on_page(
                 try:
                     page.screenshot(path="runtime/captcha_challenge.png")
                     log("[captcha] Screenshot saved: runtime/captcha_challenge.png")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("captcha solver cleanup/probe ignored: %s", exc)
                 # For image challenges, we need external help
                 # Wait a bit in case it auto-solves
                 time.sleep(5)
@@ -734,20 +756,20 @@ def solve_recaptcha_on_page(
         if page is not None:
             try:
                 page.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("captcha solver cleanup/probe ignored: %s", exc)
         if context is not None:
             try:
                 context.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("captcha solver cleanup/probe ignored: %s", exc)
         if browser is not None:
             try:
                 browser.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("captcha solver cleanup/probe ignored: %s", exc)
         if playwright_ctx is not None:
             try:
                 playwright_ctx.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("captcha solver cleanup/probe ignored: %s", exc)

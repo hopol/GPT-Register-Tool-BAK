@@ -4,35 +4,16 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
-import importlib
 import json
-import os
 import sqlite3
-import sys
 
 from .constants import EMAIL_RE
 from .constants import KNOWN_EMAIL_DOMAINS
+from ..kernel.native_loader import load_native_module
 
-
-def _load_native_store_normalize() -> Any | None:
-    mode = str(os.environ.get("RUST_ANYTHING_MODE") or "").strip().lower()
-    unit_mode = str(os.environ.get("RUST_ANYTHING_UNIT_STORE_NORMALIZE") or "").strip().lower()
-    if mode in {"old", "original"} or unit_mode in {"old", "original"}:
-        return None
-    pkg_dir = Path(__file__).resolve().parents[2] / "rust" / "store-normalize-rs" / "python"
-    if pkg_dir.is_dir():
-        pkg_str = str(pkg_dir)
-        if pkg_str not in sys.path:
-            sys.path.insert(0, pkg_str)
-    try:
-        return importlib.import_module("store_normalize_rs")
-    except (ImportError, OSError):
-        if mode in {"new", "rust"} or unit_mode in {"new", "rust"}:
-            raise
-        return None
-
-
-_NATIVE_STORE_NORMALIZE = _load_native_store_normalize()
+_NATIVE_STORE_NORMALIZE = load_native_module(
+    "sms-accounts-rs", "sms_accounts_rs.store_normalize", "RUST_ANYTHING_UNIT_STORE_NORMALIZE"
+)
 _NATIVE_NORMALIZE_EMAIL = getattr(_NATIVE_STORE_NORMALIZE, "_normalize_account_email", None)
 _NATIVE_LOOKS_CODEX_RT = getattr(_NATIVE_STORE_NORMALIZE, "_looks_codex_refresh_token", None)
 _NATIVE_JWT_ACCOUNT_TYPE = getattr(_NATIVE_STORE_NORMALIZE, "_jwt_account_type", None)
@@ -420,11 +401,29 @@ def _success_value(data, access_token):
     return bool(access_token)
 
 
+def _compact_session_payload(data):
+    """Drop unused heavy payload blobs (``marketingEligibility`` / nested ``raw_json``)."""
+    if not isinstance(data, dict):
+        return data
+    changed = "raw_json" in data
+    auth_session = data.get("auth_session")
+    strip_marketing = isinstance(auth_session, dict) and "marketingEligibility" in auth_session
+    if not changed and not strip_marketing:
+        return data
+    compacted = {k: v for k, v in data.items() if k != "raw_json"}
+    if isinstance(auth_session, dict) and "marketingEligibility" in auth_session:
+        compacted["auth_session"] = {k: v for k, v in auth_session.items() if k != "marketingEligibility"}
+    return compacted
+
+
 def _update_session_json(path, data):
     try:
         target = Path(path)
         if target.exists():
-            target.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            target.write_text(
+                json.dumps(_compact_session_payload(data), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
     except Exception as e:
         print(f"[!] Failed to update session JSON {path}: {e}")
 

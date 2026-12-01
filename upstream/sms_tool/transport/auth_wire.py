@@ -34,6 +34,10 @@ from __future__ import annotations
 from urllib.parse import quote, urlparse
 
 from .auth_headers import openai_auth_headers
+from ..kernel.native_loader import load_native_module
+
+_NATIVE_AUTH_WIRE = load_native_module("sms-kernel-rs", "sms_kernel_rs.auth_wire", "RUST_ANYTHING_UNIT_AUTH_WIRE")
+_NATIVE_IS_EXISTING_LOGIN_REDIRECT = getattr(_NATIVE_AUTH_WIRE, "_is_existing_login_redirect", None)
 
 #: Subject fragment that identifies a login (not signup) OTP mail.
 LOGIN_EMAIL_OTP_SUBJECT_KEYWORD = "login code"
@@ -41,6 +45,8 @@ LOGIN_EMAIL_OTP_SUBJECT_KEYWORD = "login code"
 
 def _is_existing_login_redirect(url) -> bool:
     """True when ``url`` is the "you already have an account" login page."""
+    if _NATIVE_IS_EXISTING_LOGIN_REDIRECT is not None and (url is None or isinstance(url, str)):
+        return bool(_NATIVE_IS_EXISTING_LOGIN_REDIRECT(url))
     parsed = urlparse(url or "")
     host = (parsed.netloc or "").lower()
     if host and host != "auth.openai.com" and not host.endswith(".auth.openai.com"):

@@ -20,17 +20,15 @@ It is dependency-free beyond the standard library and reuses the existing
 
 from __future__ import annotations
 
-import importlib
 import os
 import random
 import re
 import secrets
 import string
-import sys
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from ..kernel.native_loader import load_native_module
 
 # Scheme aliases -> canonical scheme.
 _SCHEME_ALIASES = {
@@ -369,9 +367,10 @@ def proxy_to_url(entry: ProxyEntry) -> str:
 _REGION_TAG = r"(?P<tag>region|geo|country)"
 _USER_REGION_RE = re.compile(rf"(^|[-_]){_REGION_TAG}(?P<sep>[-_])[A-Za-z]{{2}}(?=[-_]|$)")
 _USER_SID_RE = re.compile(
-    r"(?:(?<=-sid-)|(?<=_sid_)|(?<=-sessid-)|(?<=_sessid_)|(?<=-session-)|(?<=_session_))[A-Za-z0-9]+(?=[_-]|$)",
+    r"(?:(?<=-sid-)|(?<=_sid_)|(?<=-sess-)|(?<=_sess_)|(?<=-sessid-)|(?<=_sessid_)|(?<=-session-)|(?<=_session_))[A-Za-z0-9]+(?=[_-]|$)",
     re.IGNORECASE,
 )
+USER_SID_RE = _USER_SID_RE
 # rola puts its sticky session id between the final ``_`` and the region tag
 # (``SYNTHACCT7tbr_1-country-vn``).  Probed 2026-09-12 against the live gateway:
 # the provider accepts an *arbitrary* token there -- a random 4-char id
@@ -384,7 +383,7 @@ _PW_REGION_RE = re.compile(
     r"(?P<prefix>(?:^|[-_])(?:country|region|geo)[-_])(?P<cc>[A-Za-z]{2})(?=[-_]|$)", re.IGNORECASE
 )
 _PW_SID_RE = re.compile(
-    r"(?:(?<=-sid-)|(?<=_sid_)|(?<=-sessid-)|(?<=_sessid_)|(?<=-session-)|(?<=_session_)|(?<=_session-))[A-Za-z0-9]+(?=[_-]|$)",
+    r"(?:(?<=-sid-)|(?<=_sid_)|(?<=-sess-)|(?<=_sess_)|(?<=-sessid-)|(?<=_sessid_)|(?<=-session-)|(?<=_session_)|(?<=_session-))[A-Za-z0-9]+(?=[_-]|$)",
     re.IGNORECASE,
 )
 # NOTE: the tag group must stay *non-capturing* here — ``infer_region`` reads
@@ -409,31 +408,9 @@ _IPWO_CUSTOM_ZONE_RE = re.compile(
 # lane imports this module directly instead of borrowing the phone lane's name.
 # Rule 13 therefore covers six helpers, not five.
 
-
-def _load_native_proxy_entry() -> Any:
-    """Load the Rust `normalize_proxy_url_rs` acceleration module when available."""
-    mode = str(os.environ.get("RUST_ANYTHING_MODE") or "").strip().lower()
-    unit_mode = str(os.environ.get("RUST_ANYTHING_UNIT_NORMALIZE_PROXY_URL") or "").strip().lower()
-    if mode in {"old", "original"} or unit_mode in {"old", "original"}:
-        return None
-    native_root = str(Path(__file__).resolve().parent.parent.parent / "rust" / "normalize-proxy-url-rs" / "python")
-    if not os.path.isdir(native_root):
-        if mode in {"new", "rust"} or unit_mode in {"new", "rust"}:
-            raise ImportError(f"normalize_proxy_url_rs not found at {native_root}")
-        return None
-    sys.path.insert(0, native_root)
-    try:
-        return importlib.import_module("normalize_proxy_url_rs")
-    except (ImportError, OSError):
-        if mode in {"new", "rust"} or unit_mode in {"new", "rust"}:
-            raise
-        return None
-    finally:
-        if native_root in sys.path:
-            sys.path.remove(native_root)
-
-
-_NATIVE_PROXY_ENTRY = _load_native_proxy_entry()
+_NATIVE_PROXY_ENTRY = load_native_module(
+    "sms-kernel-rs", "sms_kernel_rs.normalize_proxy_url", "RUST_ANYTHING_UNIT_NORMALIZE_PROXY_URL"
+)
 _NATIVE_MASK_CREDENTIALS = getattr(_NATIVE_PROXY_ENTRY, "_mask_credentials", None)
 _NATIVE_REDACT_PROXY_TEXT = getattr(_NATIVE_PROXY_ENTRY, "redact_proxy_text", None)
 _NATIVE_RETARGET_REGION = getattr(_NATIVE_PROXY_ENTRY, "retarget_region", None)

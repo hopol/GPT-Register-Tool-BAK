@@ -17,12 +17,12 @@ from typing import Any
 
 from ..accounts.account_liveness import probe_account_liveness
 from ..config import CFG
-from ..kernel.error_classification import classify_error
 from .policy import registration_retry_decision
+from .preflight import refresh_proxy_sid
 from .progress import registration_stage
 from .result import build_registration_failure_result
 from ..kernel.sanitizer import sanitize as _sanitize, sanitize_text as _sanitize_text
-from ..utils import _timing_summary
+from ..utils import timing_summary
 
 
 def _create_account_error(create_ok, create_data):
@@ -114,12 +114,30 @@ def _probe_registration_access_token(
     except (TypeError, ValueError):
         delay = 10.0
     probes = []
+    transport_retried = False
     for index in range(count):
         probe = probe_fn(
             {"access_token": access_token, "auth_session": auth_session or {}},
             proxy=proxy,
             timeout=timeout,
         )
+        if int(probe.get("status_code") or 0) == 0 and not transport_retried:
+            # One bounded retry for transient proxy/socket drops (e.g. curl (56)
+            # Proxy CONNECT aborted) so a freshly created account keeps its live
+            # session and completes 2FA enrollment without a full batch retry.
+            # Refresh sticky proxy session id (e.g. IPOasis -sess-) when present.
+            transport_retried = True
+            retry_proxy = proxy
+            if proxy:
+                rotated = refresh_proxy_sid(str(proxy))
+                if rotated:
+                    retry_proxy = rotated
+            sleep_fn(min(1.5, delay) if delay > 0 else 1.5)
+            probe = probe_fn(
+                {"access_token": access_token, "auth_session": auth_session or {}},
+                proxy=retry_proxy,
+                timeout=timeout,
+            )
         probes.append(probe)
         if int(probe.get("status_code") or 0) != 200:
             break
@@ -292,7 +310,7 @@ def _failure_result(
         failure_class=decision.failure_class,
         email=email,
         extra={
-            "timing": _timing_summary(),
+            "timing": timing_summary(),
             "retryable": decision.retryable,
             "error_advice": decision.advice,
             "password": "[REDACTED]" if password else "",

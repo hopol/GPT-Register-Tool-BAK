@@ -10,20 +10,27 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
-import re
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..observability.operator_output import emit
 from ..payment.routing import (
     PaymentRoutePlanner,
     method_payment_config as canonical_method_payment_config,
     parse_proxy_pool as canonical_parse_proxy_pool,
     payment_proxy_pools as canonical_payment_proxy_pools,
 )
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _emit(text: str) -> None:
+    emit(_LOGGER, "%s", text)
 
 
 @dataclass(frozen=True)
@@ -90,12 +97,25 @@ def has_explicit_payment_proxy(args: Any) -> bool:
     )
 
 
+def _link_manager() -> Any:
+    import sms_tool.payment.link_manager as link_manager
+
+    return link_manager
+
+
+def _emit_desktop_ipc(payload: Any, args: Any) -> None:
+    if bool(getattr(args, "desktop_ipc", False)):
+        from ..desktop.ipc import emit_result
+
+        emit_result(payload, enabled=True)
+
+
 def payment_country(payment_method: str, explicit: str = "") -> str:
     value = str(explicit or "").strip().upper()
     if value:
         return value
 
-    from ..payment.link_manager import PAYMENT_METHODS
+    payment_methods = _link_manager().PAYMENT_METHODS
 
     method = str(payment_method or "paypal").strip().lower().replace("-", "_")
     try:
@@ -117,7 +137,7 @@ def payment_country(payment_method: str, explicit: str = "") -> str:
         # block falls back to the catalog's country below. The exception types are
         # narrowed so a real bug (e.g. a NameError) is no longer hidden.
         pass
-    spec = PAYMENT_METHODS.get(method)
+    spec = payment_methods.get(method)
     return spec.country if spec else "US"
 
 
@@ -426,10 +446,10 @@ def resolve_access_token(args: Any, *, stderr: Any = None) -> tuple[str, Any]:
     if not email and not session_file:
         return "", None
 
-    from ..session.refresh import _load_seed_session
+    from ..session.refresh import load_seed_session
 
     with contextlib.redirect_stdout(stderr or sys.stderr):
-        data, _ = _load_seed_session(email=email, session_file=session_file)
+        data, _ = load_seed_session(email=email, session_file=session_file)
     if not isinstance(data, dict):
         return "", None
 
@@ -491,16 +511,14 @@ def _probe_dependencies(packages: tuple[str, ...]) -> dict[str, bool]:
 
 
 def list_payment_methods() -> None:
-    from ..payment.link_manager import supported_payment_methods
-
-    methods = supported_payment_methods()
+    methods = _link_manager().supported_payment_methods()
     dependency_map = _method_dependency_map()
     for method in methods:
         if isinstance(method, dict):
             key = str(method.get("key") or "").strip().lower()
             if key in dependency_map:
                 method["dependencies"] = _probe_dependencies(dependency_map[key])
-    print(json.dumps({"ok": True, "methods": methods}, ensure_ascii=False, indent=2))
+    _emit(json.dumps({"ok": True, "methods": methods}, ensure_ascii=False, indent=2))
 
 
 def test_payment_proxies(args: Any, context: PaymentCommandContext) -> None:
@@ -600,11 +618,8 @@ def test_payment_proxies(args: Any, context: PaymentCommandContext) -> None:
     ok = all(bool(item.get("ok")) for item in stages.values())
     payload = {"ok": ok, "payment_method": method, "stages": stages}
     desktop_ipc = bool(getattr(args, "desktop_ipc", False))
-    if desktop_ipc:
-        from ..desktop.ipc import emit_result
-
-        emit_result(payload, enabled=True)
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_desktop_ipc(payload, args)
+    _emit(json.dumps(payload, ensure_ascii=False, indent=2))
     # A failed probe is a valid desktop result (rendered per stage); only the
     # plain CLI path signals it through a non-zero exit for scripting.
     if not ok and not desktop_ipc:
@@ -619,7 +634,6 @@ def check_payment_qualification(args: Any, context: PaymentCommandContext) -> No
     freezes which modules may import it. Success means "the probe answered"
     (including a conclusive 无可用); ``eligible`` is counted separately.
     """
-    from ..observability.diagnostics import safe_print
     from ..payment.qualification_batch import refresh_payment_qualification
     from ..storage import list_paypal_accounts
 
@@ -642,11 +656,9 @@ def check_payment_qualification(args: Any, context: PaymentCommandContext) -> No
     _print_payment_qualification_summary(result)
     desktop_ipc = bool(getattr(args, "desktop_ipc", False))
     if desktop_ipc:
-        from ..desktop.ipc import emit_result
-
-        emit_result(result, enabled=True)
+        _emit_desktop_ipc(result, args)
     else:
-        safe_print(json.dumps(result, ensure_ascii=False, indent=2))
+        _emit(json.dumps(result, ensure_ascii=False, indent=2))
     if not result.get("ok"):
         raise SystemExit(3)
 
@@ -657,13 +669,11 @@ def _print_payment_qualification_summary(result: Mapping[str, Any]) -> None:
     A failed account shows the badge *and* the raw reason, because 检测失败 alone
     cannot tell an operator whether to rotate the exit or refresh the token.
     """
-    from ..observability.diagnostics import safe_print
-
     _raw_results: object = result.get("results")
     rows = [item for item in (_raw_results if isinstance(_raw_results, list) else []) if isinstance(item, dict)]
     answered = sum(1 for item in rows if item.get("ok"))
     if result.get("abort_reason"):
-        safe_print(f"[!] 批次已中止：{result.get('abort_reason')}")
+        _emit(f"[!] 批次已中止：{result.get('abort_reason')}")
     _raw_warnings: object = result.get("warnings")
     for warning in _raw_warnings if isinstance(_raw_warnings, list) else []:
         if not isinstance(warning, dict):
@@ -672,8 +682,8 @@ def _print_payment_qualification_summary(result: Mapping[str, Any]) -> None:
         # belong in the operator's terminal, not only in the JSON payload.
         detail = str(warning.get("detail") or warning.get("code") or "").strip()
         if detail:
-            safe_print(f"[!] {detail}")
-    safe_print(
+            _emit(f"[!] {detail}")
+    _emit(
         f"[*] 支付资格检测完成：共 {len(rows)} 个账号，已判定 {answered}，"
         f"可用 {_safe_int(result.get('eligible'))}，无可用 {_safe_int(result.get('ineligible'))}，"
         f"AT失效 {_safe_int(result.get('auth_invalid'))}，"
@@ -688,7 +698,7 @@ def _print_payment_qualification_summary(result: Mapping[str, Any]) -> None:
         badge = str(item.get("payment_qualification") or "检测失败")
         reason = str(probe.get("error") or probe.get("error_code") or item.get("error") or "")
         detail = f" ({reason[:120]})" if reason else ""
-        safe_print(f"[!] {item.get('email') or ''}: {badge}{detail}")
+        _emit(f"[!] {item.get('email') or ''}: {badge}{detail}")
 
 
 def _apply_team_trial_options(args: Any, method: str, target: dict[str, Any]) -> None:
@@ -702,7 +712,6 @@ def _apply_team_trial_options(args: Any, method: str, target: dict[str, Any]) ->
 def extract_payment_link(args: Any, context: PaymentCommandContext) -> None:
     """Extract a supported protocol payment link from an AT or saved account."""
     from ..desktop.ipc import emit_event, emit_result
-    from ..payment.link_manager import generate_payment_link
 
     def output(payload: Any) -> None:
         emit_result(payload, enabled=bool(getattr(args, "desktop_ipc", False)))
@@ -826,7 +835,7 @@ def extract_payment_link(args: Any, context: PaymentCommandContext) -> None:
             if auth.get("error") == "missing_access_token" and legacy_at:
                 at, auth_context = legacy_at, legacy_context
             else:
-                print(json.dumps(public_payment_auth_result(auth), ensure_ascii=False, indent=2))
+                _emit(json.dumps(public_payment_auth_result(auth), ensure_ascii=False, indent=2))
                 raise SystemExit(3)
         else:
             at = str(auth.get("access_token") or "")
@@ -834,7 +843,7 @@ def extract_payment_link(args: Any, context: PaymentCommandContext) -> None:
     else:
         at, auth_context = context.resolve_access_token(args)
     if not at:
-        print(
+        _emit(
             json.dumps(
                 {
                     "ok": False,
@@ -879,7 +888,7 @@ def extract_payment_link(args: Any, context: PaymentCommandContext) -> None:
         kwargs["blik_code"] = getattr(args, "blik_code", None)
     _apply_team_trial_options(args, method, kwargs)
 
-    result = generate_payment_link(
+    result = _link_manager().generate_payment_link(
         access_token=at,
         proxy=route["proxy"],
         payment_method=method,
@@ -905,6 +914,86 @@ def extract_payment_link(args: Any, context: PaymentCommandContext) -> None:
             # instead of silently omitting the fields the batch view reads.
             result["authorization_queued"] = False
             result["authorization_error"] = str(exc)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    _emit(json.dumps(result, ensure_ascii=False, indent=2))
+    if not result.get("ok"):
+        raise SystemExit(3)
+
+
+def protocol_card_payment(args: Any, context: PaymentCommandContext) -> None:
+    """Execute non-CAPTCHA Stripe Hosted (cs_) or Custom (oaics_) quote/payment."""
+    lm = _link_manager()
+    quote_only = bool(getattr(args, "protocol_card_quote", False))
+    read_only = bool(getattr(args, "protocol_read_only", False)) or quote_only
+    checkout_url = str(getattr(args, "checkout_url", None) or "").strip()
+    publishable_key = str(getattr(args, "stripe_publishable_key", None) or "").strip()
+    payment_method_id = str(getattr(args, "payment_method_id", None) or "").strip()
+    card_file = str(getattr(args, "card_file", None) or "").strip()
+    country = (
+        str(getattr(args, "checkout_country", None) or getattr(args, "target_country", None) or "US").strip().upper()
+    )
+    proxy = str(
+        getattr(args, "provider_proxy", None)
+        or getattr(args, "checkout_proxy", None)
+        or getattr(args, "proxy", None)
+        or ""
+    ).strip()
+    timeout = max(5, _safe_int(getattr(args, "refresh_timeout", 30) or 30, 30))
+
+    if not checkout_url or not publishable_key:
+        payload = {
+            "ok": False,
+            "error": "--checkout-url and --stripe-publishable-key are required",
+            "error_code": "missing_protocol_payment_args",
+        }
+        _emit_desktop_ipc(payload, args)
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        raise SystemExit(2)
+
+    card: dict[str, str] | None = None
+    if not read_only and not payment_method_id:
+        try:
+            card = lm.load_card_from_env_or_file(card_file)
+        except lm.ProtocolPaymentError as exc:
+            payload = {"ok": False, "error": str(exc), "error_code": exc.error_code}
+            _emit_desktop_ipc(payload, args)
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            raise SystemExit(2) from exc
+
+    access_token, auth_ctx = context.resolve_access_token(args)
+    cookie_header = str(auth_ctx.get("cookie_header") or "") if isinstance(auth_ctx, Mapping) else ""
+    account_id = str(auth_ctx.get("account_id") or "") if isinstance(auth_ctx, Mapping) else ""
+    device_id = str(getattr(args, "device_id", None) or "")
+    runtime_cfg = (
+        None if read_only else (context.runtime_config if context.runtime_config is not None else lm._config_data())
+    )
+    try:
+        result = lm.execute_protocol_card_payment(
+            checkout_url,
+            publishable_key=publishable_key,
+            card=card,
+            payment_method_id=payment_method_id,
+            access_token=access_token,
+            cookie_header=cookie_header,
+            account_id=account_id,
+            device_id=device_id,
+            country=country,
+            proxy=proxy,
+            timeout=timeout,
+            read_only=read_only,
+            quote_only=quote_only,
+            runtime_config=runtime_cfg,
+        )
+    except lm.ProtocolPaymentError as exc:
+        result = {
+            "ok": False,
+            "status": "failed",
+            "error": str(exc),
+            "error_code": exc.error_code,
+            "error_stage": exc.error_stage,
+            "retryable": exc.retryable,
+            "status_code": exc.status_code,
+        }
+    _emit_desktop_ipc(result, args)
+    sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     if not result.get("ok"):
         raise SystemExit(3)

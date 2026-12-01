@@ -28,6 +28,12 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
+from ..kernel.native_loader import load_native_module
+
+_NATIVE_ACCOUNT_STAGES_URL = load_native_module(
+    "sms-registration-rs", "sms_registration_rs.account_stages_url", "RUST_ANYTHING_UNIT_ACCOUNT_STAGES_URL"
+)
+_NATIVE_STRIP_PROMPT_QUERY = getattr(_NATIVE_ACCOUNT_STAGES_URL, "_strip_prompt_query", None)
 
 from curl_cffi import requests as curl_requests
 
@@ -167,6 +173,11 @@ def create_account(workflow: RegistrationWorkflow) -> None:
             referer=f"{s.auth_base}/about-you",
             label="Create account continue",
         )
+        # Refresh the post-create checkpoint *after* the callback hop lands so
+        # the stored cookie jar captures ``__Secure-next-auth.session-token``
+        # rather than the pre-callback anonymous jar.
+        if s.create_ok and not s.existing_account:
+            workflow._persist_checkpoint(registration_checkpoint.SESSION_PENDING_STATE)
     except Exception as exc:  # broad-except: compat - the stage must not fail here
         _emit(_LOGGER, "  Create account continue transport warning: %s", describe_exception(exc))
 
@@ -350,6 +361,8 @@ def _is_registration_disallowed(create_data: Any) -> bool:
 
 def _strip_prompt_query(url: str) -> str:
     """Remove ``prompt`` query params so reauthorize reuses OTP-verified cookies."""
+    if _NATIVE_STRIP_PROMPT_QUERY is not None and isinstance(url, str):
+        return _NATIVE_STRIP_PROMPT_QUERY(url)
     parsed = urlparse(str(url or "").strip())
     if not parsed.scheme or not parsed.hostname:
         return ""
@@ -442,6 +455,120 @@ def _reauthorize_after_registration_disallowed(workflow: RegistrationWorkflow) -
         return False
 
 
+def _recover_created_account_session(workflow: RegistrationWorkflow) -> None:
+    """Break the cookieless ``auth_session_pending`` retry loop on newly created accounts.
+
+    When ``create_account`` succeeded (``create_ok=True``) but the callback hop
+    failed to land ``__Secure-next-auth.session-token``, polling ``/api/auth/session``
+    with the anonymous jar returns an empty 200 every time. First replay the saved
+    ``continue_url`` once; if the jar is still anonymous and the mailbox is live,
+    establish a fresh session via the existing-account email-OTP lane.
+    """
+    r = workflow.r
+    s = workflow.runtime
+    if s.access_token or s.existing_account or not s.create_ok:
+        return
+    if registration_checkpoint.has_nextauth_session_cookie(s.session):
+        if not getattr(s, "_session_cookie_retry_tried", False):
+            setattr(s, "_session_cookie_retry_tried", True)
+            _emit(_LOGGER, "  NextAuth cookie present but accessToken empty; retrying auth session once...")
+            cancellable_sleep(1.5)
+            try:
+                s.auth_session = r._fetch_auth_session(s.session, s.chat_base, s.base_headers)
+                s.auth_body = s.auth_session.get("body") or {}
+                s.access_token = r._auth_session_access_token(s.auth_body)
+                if s.access_token:
+                    _emit(_LOGGER, "  Recovered ChatGPT session on auth-session retry")
+            except (
+                curl_requests.errors.RequestsError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+            ) as exc:
+                _emit(_LOGGER, "  Auth-session retry warning: %s", describe_exception(exc))
+        return
+
+    continue_url = str(r._create_account_continue_url(s.create_data) or "").strip()
+    if continue_url and not getattr(s, "_continue_url_recovery_tried", False):
+        setattr(s, "_continue_url_recovery_tried", True)
+        _emit(_LOGGER, "  NextAuth session cookie missing; replaying create-account callback once...")
+        try:
+            r._follow_continue_url(
+                s.session,
+                continue_url,
+                s.base_headers,
+                referer=f"{s.auth_base}/about-you",
+                label="Recover create account continue",
+            )
+            s.auth_session = r._fetch_auth_session(s.session, s.chat_base, s.base_headers)
+            s.auth_body = s.auth_session.get("body") or {}
+            s.access_token = r._auth_session_access_token(s.auth_body)
+            if s.access_token:
+                _emit(_LOGGER, "  Recovered ChatGPT session after callback replay")
+                return
+        except (
+            curl_requests.errors.RequestsError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            _emit(_LOGGER, "  Callback replay recovery warning: %s", describe_exception(exc))
+
+    if (
+        not s.access_token
+        and not registration_checkpoint.has_nextauth_session_cookie(s.session)
+        and s.mailbox is not None
+        and s.username
+        and not getattr(s, "_created_account_relogin_tried", False)
+        and callable(getattr(r, "_login_existing_account_with_email_otp", None))
+    ):
+        setattr(s, "_created_account_relogin_tried", True)
+        _emit(_LOGGER, "  Created account still lacks NextAuth cookie; recovering session via email OTP login...")
+        login_session = _new_registration_session(proxy=s.proxy or "")
+        workflow._install_edge_challenge_hook(login_session)
+        r._set_oai_did_cookie(login_session, s.device_id)
+        try:
+            recovered = r._login_existing_account_with_email_otp(
+                session=login_session,
+                username=s.username,
+                mailbox=s.mailbox,
+                did=s.device_id,
+                session_logging_id=s.session_logging_id,
+                auth_base=s.auth_base,
+                chat_base=s.chat_base,
+                base_headers=s.base_headers,
+                csrf_token=s.csrf_token,
+                proxy=s.proxy,
+                sentinel_token=s.sentinel_token,
+                sentinel_so_token=s.sentinel_so_token,
+                password=_login_probe_password(s),
+                totp_secret=r._stored_registration_totp(s.username),
+                allow_passwordless=True,
+            )
+        except (
+            curl_requests.errors.RequestsError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            _emit(_LOGGER, "  Created-account email OTP recovery warning: %s", describe_exception(exc))
+            return
+        if isinstance(recovered, dict) and recovered.get("ok"):
+            s.auth_session = r._fetch_auth_session(login_session, s.chat_base, s.base_headers)
+            s.auth_body = s.auth_session.get("body") or {}
+            s.access_token = r._auth_session_access_token(s.auth_body)
+            if s.access_token:
+                s.login_session = s.session
+                s.session = login_session
+                _emit(_LOGGER, "  Recovered created-account session via email OTP login")
+
+
 def fetch_auth_session(
     workflow: RegistrationWorkflow,
     *,
@@ -465,6 +592,8 @@ def fetch_auth_session(
         if s.access_token:
             s.create_ok = True
             _emit(_LOGGER, "  Recovered ChatGPT session via limited reauthorize after registration_disallowed")
+    if not s.access_token and not s.existing_account and getattr(s, "create_ok", False):
+        _recover_created_account_session(workflow)
     workflow._persist_checkpoint(
         "at_probe_pending" if s.access_token else registration_checkpoint.SESSION_PENDING_STATE
     )

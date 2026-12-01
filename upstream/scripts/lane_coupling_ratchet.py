@@ -60,11 +60,13 @@ PKG = "sms_tool"
 EXCLUDED_DIRS = {"__pycache__", "_vendor"}
 
 #: Second path component (``sms_tool.<this>``) -> registration lane.
+#: Note: ``sms_tool.sentinel`` is shared Layer-4 anti-bot infrastructure consumed
+#: by both registration and payment lanes (not registration workflow); the
+#: registration-specific token wrapper lives under ``registration.sentinel_tokens``.
 REGISTRATION_PREFIXES = (
     "registration",
     "auth_",
     "mailbox",
-    "sentinel",
     "phone_",
     "otp_strategy",
     "sms_provider",
@@ -84,14 +86,9 @@ PAYMENT_PREFIXES = (
     "payment_",
     "pay_link",
     "paypal",
-    "paypal_link",
-    "upi_link",
-    "gcash_",
-    "wallet_",
     "pp_link_helpers",
     "checkout_contract",
     "promotion_states",
-    "regional_payment_adapter",
 )
 
 #: Registration-lane modules the payment lane may import.  All three are shared

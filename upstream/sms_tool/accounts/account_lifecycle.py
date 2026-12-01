@@ -12,6 +12,12 @@ from typing import Any, Mapping, Iterable
 
 from ..config import ConfigInput, resolve_config_file, resolve_runtime_config
 from ..storage import database_path
+from ..kernel.native_loader import load_native_module
+
+_NATIVE_ACCOUNT_LIFECYCLE = load_native_module(
+    "sms-accounts-rs", "sms_accounts_rs.account_lifecycle", "RUST_ANYTHING_UNIT_ACCOUNT_LIFECYCLE"
+)
+_NATIVE_EMAIL_CORE = getattr(_NATIVE_ACCOUNT_LIFECYCLE, "_email_core", None)
 
 
 @dataclass(frozen=True)
@@ -199,6 +205,8 @@ def _email_core(email: str) -> str:
     ``sampleaccount66+oai01@hotmail.com`` both yield
     ``sampleaccount66oai01hotmailcom``.
     """
+    if _NATIVE_EMAIL_CORE is not None and isinstance(email, str):
+        return _NATIVE_EMAIL_CORE(email)
     return "".join(ch for ch in email.lower() if ch.isalnum())
 
 

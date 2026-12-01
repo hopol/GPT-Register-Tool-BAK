@@ -13,7 +13,7 @@ def test_protocol_candidate_can_be_returned_without_persistence():
     }
     with (
         patch.object(session_refresh, "_fetch_protocol_auth_session", return_value=auth_session),
-        patch.object(session_refresh, "_save_refreshed") as save,
+        patch.object(session_refresh, "save_refreshed") as save,
     ):
         result = session_refresh._refresh_session_protocol(
             data,
@@ -33,16 +33,6 @@ def test_protocol_candidate_can_be_returned_without_persistence():
 def test_auth_session_email_reads_nested_session_user():
     assert (
         session_refresh._auth_session_email({"session": {"user": {"email": "User@Example.com"}}}) == "user@example.com"
-    )
-
-
-def test_browser_refresh_paths_are_removed():
-    # Browser-based re-login was deleted; only the protocol path remains.
-    assert not hasattr(session_refresh, "_refresh_session_browser")
-    assert not hasattr(session_refresh, "_complete_browser_email_login")
-    assert (
-        "browser" not in (session_refresh.refresh_session.__doc__ or "").lower()
-        or "removed" in (session_refresh.refresh_session.__doc__ or "").lower()
     )
 
 

@@ -22,6 +22,7 @@ import urllib.parse
 import uuid
 from typing import Any
 
+from ..kernel.native_loader import load_native_module
 from ..transport import endpoints
 from ..transport.auth_headers import (
     auth_impersonate,
@@ -32,6 +33,12 @@ from ..transport.auth_headers import (
 from ..transport.http_client import request_with_retry
 
 logger = logging.getLogger(__name__)
+_NATIVE_ACCOUNT_2FA_REAUTH = load_native_module(
+    "sms-accounts-rs", "sms_accounts_rs.account_2fa_reauth", "RUST_ANYTHING_UNIT_ACCOUNT_2FA_REAUTH"
+)
+_NATIVE_NEEDS_REAUTH = (
+    getattr(_NATIVE_ACCOUNT_2FA_REAUTH, "_needs_reauth", None) if _NATIVE_ACCOUNT_2FA_REAUTH is not None else None
+)
 
 
 def _impersonate() -> str:
@@ -216,7 +223,9 @@ def _activate_totp(session, access_token: str, did: str, secret: str, session_id
 
     url = endpoints.CHATGPT_BASE + "/backend-api/accounts/mfa/user/activate_enrollment"
     headers = _mfa_chatgpt_headers(access_token, did, base_headers, include_content_type=True)
-    totp_code = pyotp.TOTP(secret).now()
+    # PyOTP 2.12+ ships py.typed without listing TOTP in __all__; lookup via
+    # getattr keeps pyright clean and preserves patch("pyotp.TOTP") test seams.
+    totp_code = getattr(pyotp, "TOTP")(secret).now()
     r = request_with_retry(
         session,
         "post",
@@ -264,7 +273,9 @@ def _totp_already_enabled(info: dict[str, Any] | None) -> bool:
 
 
 def _needs_reauth(error: BaseException) -> bool:
-    text = str(error).lower()
+    if _NATIVE_NEEDS_REAUTH is not None:
+        return _NATIVE_NEEDS_REAUTH(error if error is None or isinstance(error, str) else str(error))
+    text = str(error or "").lower()
     return any(
         token in text
         for token in (

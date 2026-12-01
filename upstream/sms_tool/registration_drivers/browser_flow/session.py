@@ -19,6 +19,13 @@ from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
+_NATIVE_BROWSER_FLOW_SESSION = dom_fields.load_native_module(
+    "sms-registration-rs",
+    "sms_registration_rs.browser_flow_session",
+    "RUST_ANYTHING_UNIT_BROWSER_FLOW_SESSION",
+)
+_NATIVE_BROWSER_FAILURE_CLASS = getattr(_NATIVE_BROWSER_FLOW_SESSION, "_browser_failure_class", None)
+
 
 def _browser_access_token_probe(browser: Any, account: Mapping[str, Any], *, timeout: int = 30) -> dict[str, Any]:
     """Probe usage through the connected browser's own network exit.
@@ -168,8 +175,8 @@ def _session_payload(
             if callable(select_page):
                 try:
                     select_page()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("browser flow session diagnostic ignored: %s", exc)
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(1, remaining))
@@ -224,8 +231,8 @@ def _session_payload(
             if isinstance(state, dict):
                 details += ":host=" + str(state.get("current_host") or "")
                 details += ":session_cookie=" + ("present" if state.get("session_cookie_present") else "absent")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("browser flow session diagnostic ignored: %s", exc)
     if "chatgpt_context_unavailable" in last_error_marker:
         code = "browser_chatgpt_context_unavailable"
     elif last_status == 429:
@@ -247,12 +254,12 @@ def _browser_diagnostics(page: Any, driver: str) -> dict[str, Any]:
         parsed = urlsplit(str(page.url or ""))
         diagnostics["url_host"] = str(parsed.hostname or "")
         diagnostics["url_path"] = str(parsed.path or "")[:120]
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("browser flow session diagnostic ignored: %s", exc)
     try:
         diagnostics["title"] = dom_fields._safe_text(page.title())[:120]
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("browser flow session diagnostic ignored: %s", exc)
     # Record bounded DOM landmarks, never page content, cookies, or tokens.
     # These fields distinguish a slow SPA transition from a wrong page or
     # challenge when a selector-based state probe times out.
@@ -291,8 +298,8 @@ def _browser_diagnostics(page: Any, driver: str) -> dict[str, Any]:
                     "chat_path": bool(state.get("chat_path")),
                 }
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("browser flow session diagnostic ignored: %s", exc)
     return diagnostics
 
 
@@ -300,8 +307,9 @@ def _safe_proxy_audit(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
     """Keep only non-sensitive proxy-pool audit fields in registration output."""
     _raw_value: object = metadata
     value: Mapping = _raw_value if isinstance(_raw_value, Mapping) else {}
+    _raw_pool_index = value.get("pool_index")
     return {
-        "pool_index": int(value.get("pool_index", -1) or -1),
+        "pool_index": -1 if _raw_pool_index in (None, "") else int(_raw_pool_index),
         "expected_country": str(value.get("expected_country") or "").strip().upper(),
         "actual_country": str(value.get("actual_country") or "").strip().upper(),
         "scheme": str(value.get("scheme") or "").strip().lower(),
@@ -329,6 +337,8 @@ def _post_registration_dwell(config: Mapping[str, Any]) -> float:
 
 
 def _browser_failure_class(code: str) -> str:
+    if _NATIVE_BROWSER_FAILURE_CLASS is not None and (code is None or isinstance(code, str)):
+        return _NATIVE_BROWSER_FAILURE_CLASS(code)
     value = str(code or "").lower()
     if "registration_cancelled" in value:
         return "cancelled"
@@ -495,7 +505,9 @@ def _bind_totp_in_browser(
         try:
             import pyotp
 
-            totp_code = pyotp.TOTP(secret).now()
+            # PyOTP 2.12+ ships py.typed without listing TOTP in __all__; lookup via
+            # getattr keeps pyright clean and preserves patch("pyotp.TOTP") test seams.
+            totp_code = getattr(pyotp, "TOTP")(secret).now()
         except ImportError:
             return {"ok": False, "error": "pyotp_not_installed", "totp_secret": secret}
 

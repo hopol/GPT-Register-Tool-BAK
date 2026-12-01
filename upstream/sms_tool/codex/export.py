@@ -4,16 +4,20 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from curl_cffi import requests as curl_requests
 
 from ..config import CFG
 from .oauth import refresh_codex_oauth_session
 from ..kernel.paths import output_dir
-from ..session.refresh import _load_seed_session, _session_token, refresh_session
+from ..session.refresh import load_seed_session, session_token as _session_token, refresh_session
 from ..storage import _looks_codex_refresh_token, upsert_account
-from typing import Any
 from ..transport import endpoints
+from ..kernel.native_loader import load_native_module
+
+_NATIVE_CODEX_JWT = load_native_module("sms-accounts-rs", "sms_accounts_rs.codex_jwt", "RUST_ANYTHING_UNIT_CODEX_JWT")
+_NATIVE_JWT_CLAIMS = getattr(_NATIVE_CODEX_JWT, "_jwt_claims", None)
 
 
 def export_codex_session(
@@ -26,7 +30,7 @@ def export_codex_session(
     require_refresh_token=False,
     force_email_otp_login=False,
 ):
-    data, json_path = _load_seed_session(email=email, session_file=session_file)
+    data, json_path = load_seed_session(email=email, session_file=session_file)
     target_email = (email or data.get("email") or "").strip().lower()
     if not target_email:
         return {"ok": False, "error": "missing_email"}
@@ -43,7 +47,7 @@ def export_codex_session(
             force_email_otp_login=force_email_otp_login,
         )
         if refresh_result.get("ok"):
-            data, json_path = _load_seed_session(email=target_email, session_file=json_path)
+            data, json_path = load_seed_session(email=target_email, session_file=json_path)
         elif _is_terminal_account_deactivated(refresh_result):
             return {
                 "ok": False,
@@ -405,6 +409,8 @@ def _codex_export_path(email, export_dir):
 
 
 def _jwt_claims(token):
+    if _NATIVE_JWT_CLAIMS is not None and isinstance(token, str):
+        return _NATIVE_JWT_CLAIMS(token)
     try:
         parts = str(token or "").split(".")
         if len(parts) < 2:

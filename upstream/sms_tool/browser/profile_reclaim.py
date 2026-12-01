@@ -39,8 +39,14 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Callable, Iterable
+from ..kernel.native_loader import load_native_module
 
 _LOGGER = logging.getLogger(__name__)
+
+_NATIVE_PROFILE_RECLAIM = load_native_module(
+    "sms-registration-rs", "sms_registration_rs.profile_reclaim", "RUST_ANYTHING_UNIT_PROFILE_RECLAIM"
+)
+_NATIVE_REFERENCES_PROFILE = getattr(_NATIVE_PROFILE_RECLAIM, "_references_profile", None)
 
 #: Image-name fragments that identify a browser this project could have started.
 #: Used as the guard on termination, never as the way a holder is *found*.
@@ -85,6 +91,8 @@ def _references_profile(command_line: str, target: str) -> bool:
     A sibling directory, or a path that merely appears inside some other
     argument, is not a holder.
     """
+    if _NATIVE_REFERENCES_PROFILE is not None and isinstance(command_line, str) and isinstance(target, str):
+        return bool(_NATIVE_REFERENCES_PROFILE(command_line, target))
     if not target:
         return False
     for token in _TOKEN_SPLIT_RE.split(_normalize(command_line)):

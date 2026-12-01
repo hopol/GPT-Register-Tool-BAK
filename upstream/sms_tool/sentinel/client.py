@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import hashlib
 import json
 import os
@@ -11,8 +12,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from ..transport import endpoints, http_backend
-from ..transport.tls_fingerprint import apply_to_session as _apply_tls_fingerprint
+from ..transport import endpoints, http_backend, tls_fingerprint
 from ..transport.auth_headers import (
     accept_encoding_for,
     auth_impersonate,
@@ -21,11 +21,21 @@ from ..transport.auth_headers import (
     sentinel_fingerprint,
 )
 from ..transport.http_client import request_with_retry
-from ..proxy.entry import normalize_proxy_url, redact_proxy_text
+from ..proxy.entry import load_native_module, normalize_proxy_url, redact_proxy_text
 from .bundle import sentinel_version
 from .runner import SentinelRunnerError, run_sentinel_sdk
 from .surface import random_probes
 
+_apply_tls_fingerprint = tls_fingerprint.apply_to_session
+_NATIVE_SENTINEL_CLIENT_DIGEST = load_native_module(
+    "sms-registration-rs",
+    "sms_registration_rs.sentinel_client_digest",
+    "RUST_ANYTHING_UNIT_SENTINEL_CLIENT_DIGEST",
+)
+_NATIVE_SECRET_DIGEST = getattr(_NATIVE_SENTINEL_CLIENT_DIGEST, "_secret_digest", None)
+
+
+_LOGGER = logging.getLogger(__name__)
 
 SENTINEL_REQ_URL = "https://sentinel.openai.com/backend-api/sentinel/req"
 #: Sentinel flow the ChatGPT ``payments/checkout`` create gate reads. The
@@ -181,7 +191,7 @@ def _root_reason(exc: BaseException, proxy: str | None = None) -> str:
         seen.add(id(deepest))
     try:
         text = " ".join(str(deepest).split())
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         text = ""
     if text:
         text = redact_proxy_text(text, proxy)
@@ -545,7 +555,7 @@ def issue_sentinel_token(
         if owned_session:
             try:
                 active_session.close()
-            except Exception:
+            except (OSError, RuntimeError, AttributeError):
                 pass
     try:
         parsed = json.loads(token)
@@ -760,6 +770,8 @@ CHECKOUT_SENTINEL_CACHE_MAX_ENTRIES = 256
 
 
 def _secret_digest(value: str) -> str:
+    if _NATIVE_SECRET_DIGEST is not None and (value is None or isinstance(value, str)):
+        return _NATIVE_SECRET_DIGEST(value)
     text = str(value or "")
     return hashlib.sha256(text.encode("utf-8")).hexdigest() if text else ""
 
@@ -903,7 +915,7 @@ def issue_sentinel_bundle(
         if owned_session:
             try:
                 active_session.close()
-            except Exception:
+            except (OSError, RuntimeError, AttributeError):
                 pass
     username = issued.get("username_password_create")
     authorize = issued.get("authorize_continue")

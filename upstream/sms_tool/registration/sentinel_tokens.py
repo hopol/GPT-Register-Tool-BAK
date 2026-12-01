@@ -1,14 +1,10 @@
-import importlib
 import json
 import logging
 import os
 import re
-import sys
 import threading
 import time
 import uuid
-from pathlib import Path
-from typing import Any
 
 from curl_cffi import requests as curl_requests
 
@@ -24,30 +20,22 @@ from ..proxy.entry import (
 )
 from ..observability.operator_output import emit as _emit
 from ..sentinel import client as _sentinel_client
+from ..kernel.native_loader import load_native_module
 
 _LOGGER = logging.getLogger(__name__)
 
-
-def _load_native_sentinel_tokens() -> Any | None:
-    mode = str(os.environ.get("RUST_ANYTHING_MODE") or "").strip().lower()
-    unit_mode = str(os.environ.get("RUST_ANYTHING_UNIT_SENTINEL_TOKENS") or "").strip().lower()
-    if mode in {"old", "original"} or unit_mode in {"old", "original"}:
-        return None
-    pkg_dir = Path(__file__).resolve().parents[2] / "rust" / "sentinel-tokens-rs" / "python"
-    if pkg_dir.is_dir():
-        pkg_str = str(pkg_dir)
-        if pkg_str not in sys.path:
-            sys.path.insert(0, pkg_str)
-    try:
-        return importlib.import_module("sentinel_tokens_rs")
-    except (ImportError, OSError):
-        if mode in {"new", "rust"} or unit_mode in {"new", "rust"}:
-            raise
-        return None
-
-
-_NATIVE_SENTINEL_TOKENS = _load_native_sentinel_tokens()
+_NATIVE_SENTINEL_TOKENS = load_native_module(
+    "sms-registration-rs", "sms_registration_rs.sentinel_tokens", "RUST_ANYTHING_UNIT_SENTINEL_TOKENS"
+)
 _NATIVE_SOLVE_POW = getattr(_NATIVE_SENTINEL_TOKENS, "_solve_pow", None)
+_NATIVE_SENTINEL_DEVICE_CHECK = load_native_module(
+    "sms-registration-rs",
+    "sms_registration_rs.sentinel_device_check",
+    "RUST_ANYTHING_UNIT_SENTINEL_DEVICE_CHECK",
+)
+_NATIVE_VALIDATE_SENTINEL_DEVICE_PAYLOAD = getattr(
+    _NATIVE_SENTINEL_DEVICE_CHECK, "_validate_sentinel_device_payload", None
+)
 
 SENTINEL_CACHE_FILE = runtime_file(CFG, "sentinel_cache.json")
 
@@ -114,10 +102,10 @@ def _get_cached_sentinel(force_fresh=False):
                 age = time.time() - cache.get("ts", 0)
                 ttl = int((CFG.get("timeouts") or {}).get("token_cache_ttl", 600) or 600)
                 if age < ttl and cache.get("sentinel_token"):
-                    print(f"[*] Using cached sentinel token (age: {age:.0f}s)")
+                    _emit(_LOGGER, f"[*] Using cached sentinel token (age: {age:.0f}s)")
                     return cache
             except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-                print(f"  [!] Sentinel cache read failed: {exc}")
+                _emit(_LOGGER, f"  [!] Sentinel cache read failed: {exc}")
     return None
 
 
@@ -135,10 +123,10 @@ def _save_sentinel_cache(data):
             # hand, and the next call simply misses the cache and re-fetches.
             _emit(_LOGGER, "  [!] Sentinel cache write failed: %s", exc)
             return
-    print(f"[*] Sentinel token cached")
+    _emit(_LOGGER, f"[*] Sentinel token cached")
 
 
-def _cookie_jar_header(cookies):
+def cookie_jar_header(cookies):
     if not cookies:
         return ""
     try:
@@ -160,7 +148,7 @@ def _cookie_jar_header(cookies):
         return ""
 
 
-def _sentinel_device_id(sentinel_data):
+def sentinel_device_id(sentinel_data):
     data = sentinel_data or {}
     did = str(data.get("oai_did") or "").strip()
     if did:
@@ -172,33 +160,64 @@ def _sentinel_device_id(sentinel_data):
         return ""
 
 
+def _validate_sentinel_device_payload(
+    expected: str,
+    actual: str,
+    sentinel_token: str,
+    sentinel_oauth_token: str,
+    cookie_header: str,
+) -> str:
+    """Validate Sentinel token JSON IDs and cookie ``oai-did`` against ``expected``."""
+    if _NATIVE_VALIDATE_SENTINEL_DEVICE_PAYLOAD is not None and all(
+        isinstance(value, str) for value in (expected, actual, sentinel_token, sentinel_oauth_token, cookie_header)
+    ):
+        return str(
+            _NATIVE_VALIDATE_SENTINEL_DEVICE_PAYLOAD(
+                expected, actual, sentinel_token, sentinel_oauth_token, cookie_header
+            )
+        )
+    if expected and actual and expected != actual:
+        return "sentinel_extract_failed: oai-did does not match Sentinel device id"
+    resolved_actual = expected if (expected and not actual) else actual
+    for key, raw in (("sentinel_token", sentinel_token), ("sentinel_oauth_token", sentinel_oauth_token)):
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+            token_id = str(parsed.get("id") or "").strip()
+        except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
+            return f"sentinel_extract_failed: invalid {key}"
+        if expected and token_id != expected:
+            return f"sentinel_extract_failed: {key} id does not match oai-did"
+    if expected and resolved_actual != expected:
+        return "sentinel_extract_failed: missing Sentinel device id"
+    if expected and cookie_header:
+        cookie_match = re.search(r"(?:^|[;\s])oai-did=([^;\s]+)", cookie_header, re.I)
+        if cookie_match and cookie_match.group(1).strip() != expected:
+            return "sentinel_extract_failed: cookie oai-did does not match Sentinel device id"
+    return ""
+
+
 def assert_sentinel_device_id(sentinel_data, device_id: str) -> str:
     """Validate every Sentinel token and cookie identity before auth requests."""
     expected = str(device_id or "").strip()
     _raw_data: object = sentinel_data
     data: dict = _raw_data if isinstance(_raw_data, dict) else {}
     actual = str(data.get("oai_did") or "").strip()
-    if expected and actual and expected != actual:
-        raise ValueError("sentinel_extract_failed: oai-did does not match Sentinel device id")
+    sentinel_token = str(data.get("sentinel_token") or "").strip()
+    sentinel_oauth_token = str(data.get("sentinel_oauth_token") or "").strip()
+    cookie_header = str(data.get("cookie_str") or data.get("cookie_header") or "")
+    error = _validate_sentinel_device_payload(
+        expected,
+        actual,
+        sentinel_token,
+        sentinel_oauth_token,
+        cookie_header,
+    )
+    if error:
+        raise ValueError(error)
     if expected and not actual:
         actual = expected
-    for key in ("sentinel_token", "sentinel_oauth_token"):
-        raw = str(data.get(key) or "").strip()
-        if not raw:
-            continue
-        try:
-            token_id = str(json.loads(raw).get("id") or "").strip()
-        except Exception as exc:
-            raise ValueError(f"sentinel_extract_failed: invalid {key}") from exc
-        if expected and token_id != expected:
-            raise ValueError(f"sentinel_extract_failed: {key} id does not match oai-did")
-    if expected and actual != expected:
-        raise ValueError("sentinel_extract_failed: missing Sentinel device id")
-    cookie_header = str(data.get("cookie_str") or data.get("cookie_header") or "")
-    if expected and cookie_header:
-        cookie_match = re.search(r"(?:^|[;\s])oai-did=([^;\s]+)", cookie_header, re.I)
-        if cookie_match and cookie_match.group(1).strip() != expected:
-            raise ValueError("sentinel_extract_failed: cookie oai-did does not match Sentinel device id")
     for header_key in ("headers", "auth_headers"):
         headers = data.get(header_key)
         if isinstance(headers, dict):
@@ -215,7 +234,7 @@ def assert_sentinel_device_id(sentinel_data, device_id: str) -> str:
     return expected or actual
 
 
-def _set_oai_did_cookie(session, did):
+def set_oai_did_cookie(session, did):
     if did:
         for domain in (".openai.com", "chatgpt.com"):
             try:
@@ -224,11 +243,11 @@ def _set_oai_did_cookie(session, did):
                 continue
 
 
-def _import_sentinel_cookies(session, sentinel_data, did):
+def import_sentinel_cookies(session, sentinel_data, did):
     cookie_str = str((sentinel_data or {}).get("cookie_str") or "").strip()
     if cookie_str:
         import_cookie_header(session, cookie_str, "auth.openai.com")
-    _set_oai_did_cookie(session, did)
+    set_oai_did_cookie(session, did)
 
 
 def _solve_pow(seed, difficulty_hex):
@@ -254,7 +273,7 @@ def _solve_pow(seed, difficulty_hex):
     return ""
 
 
-def _sentinel_frame_version():
+def sentinel_frame_version():
     from ..sentinel.bundle import sentinel_version
 
     return sentinel_version()
@@ -266,10 +285,10 @@ def _build_sentinel_pow_token(flow_data, did, flow):
     pow_info = flow_data.get("proofofwork", {}) if isinstance(flow_data, dict) else {}
     t = ""
     if pow_info.get("required") and pow_info.get("seed") and pow_info.get("difficulty"):
-        print(f"  [*] Solving sentinel PoW flow={flow} difficulty={pow_info['difficulty']}...")
+        _emit(_LOGGER, f"  [*] Solving sentinel PoW flow={flow} difficulty={pow_info['difficulty']}...")
         t = _solve_pow(str(pow_info["seed"]), str(pow_info["difficulty"]))
         if not t:
-            print(f"  [!] PoW solve failed for flow={flow}, proceeding without it")
+            _emit(_LOGGER, f"  [!] PoW solve failed for flow={flow}, proceeding without it")
     return json.dumps(
         {
             "p": flow_data.get("p", ""),
@@ -281,7 +300,7 @@ def _build_sentinel_pow_token(flow_data, did, flow):
     )
 
 
-def _extract_sentinel_http(proxy=None, persist=True, device_id=None):
+def extract_sentinel_http(proxy=None, persist=True, device_id=None):
     """Extract sentinel tokens via direct HTTP POST (no browser needed).
 
     Mirrors fetchSentinelViaProtocol from standalone-phone-protocol.
@@ -319,7 +338,7 @@ def _extract_sentinel_http(proxy=None, persist=True, device_id=None):
                     "Content-Type": "text/plain;charset=UTF-8",
                     "Accept": "*/*",
                     "Origin": "https://sentinel.openai.com",
-                    "Referer": f"https://sentinel.openai.com/backend-api/sentinel/frame.html?sv={_sentinel_frame_version()}",
+                    "Referer": f"https://sentinel.openai.com/backend-api/sentinel/frame.html?sv={sentinel_frame_version()}",
                     "User-Agent": auth_user_agent(),
                 },
                 timeout=30,
@@ -327,7 +346,7 @@ def _extract_sentinel_http(proxy=None, persist=True, device_id=None):
             )
             return resp.json()
         except Exception as e:
-            print(f"  [!] HTTP sentinel fetch failed for flow={flow}: {_redact_proxy_text(e, proxy)}")
+            _emit(_LOGGER, f"  [!] HTTP sentinel fetch failed for flow={flow}: {_redact_proxy_text(e, proxy)}")
             return None
 
     for flow in flows:
@@ -351,10 +370,10 @@ def _extract_sentinel_http(proxy=None, persist=True, device_id=None):
     oauth = results.get("oauth_create_account", {})
 
     if not upc.get("token"):
-        print("  [!] HTTP sentinel: no token in username_password_create response")
+        _emit(_LOGGER, "  [!] HTTP sentinel: no token in username_password_create response")
         return None
     if not authorize.get("token") or not authorize.get("so"):
-        print("  [!] HTTP sentinel: no token in authorize_continue response")
+        _emit(_LOGGER, "  [!] HTTP sentinel: no token in authorize_continue response")
         return None
 
     # Build sentinel_token (same structure as browser path)
@@ -391,12 +410,12 @@ def _extract_sentinel_http(proxy=None, persist=True, device_id=None):
             impersonate=auth_impersonate(),
         )
         # Extract cookies from the session
-        cookie_str = _cookie_jar_header(session.cookies)
+        cookie_str = cookie_jar_header(session.cookies)
         # Ensure oai-did cookie is set
         session.cookies.set("oai-did", did, domain=".openai.com")
         cookie_str = "; ".join(item for item in (f"oai-did={did}", cookie_str) if item)
     except Exception as e:
-        print(f"  [!] Auth prime request failed: {_redact_proxy_text(e, proxy)}")
+        _emit(_LOGGER, f"  [!] Auth prime request failed: {_redact_proxy_text(e, proxy)}")
         cookie_str = f"oai-did={did}"
 
     result = {
@@ -456,7 +475,7 @@ def _http_fallback_enabled() -> bool:
     return isinstance(value, bool) and value
 
 
-def _sentinel_max_concurrency():
+def sentinel_max_concurrency():
     _raw_cfg: object = CFG.get("email_registration")
     cfg: dict = _raw_cfg if isinstance(_raw_cfg, dict) else {}
     try:
@@ -549,12 +568,12 @@ def _extract_sentinel_quickjs(proxy=None, persist=True, device_id=None):
             proxy=proxy,
         )
     except Exception as exc:
-        print(f"  [!] Sentinel Node runner unavailable: {_redact_proxy_text(exc, proxy)}")
+        _emit(_LOGGER, f"  [!] Sentinel Node runner unavailable: {_redact_proxy_text(exc, proxy)}")
         return None
     try:
         assert_sentinel_device_id(result, did)
     except ValueError as exc:
-        print(f"  [!] Sentinel Node runner identity mismatch: {exc}")
+        _emit(_LOGGER, f"  [!] Sentinel Node runner identity mismatch: {exc}")
         return None
     if persist:
         _save_sentinel_cache(result)
@@ -563,14 +582,14 @@ def _extract_sentinel_quickjs(proxy=None, persist=True, device_id=None):
 
 # Fresh account registrations may extract Sentinel data concurrently, but the
 # gate remains deliberately small to avoid overwhelming sentinel.openai.com.
-_sentinel_extraction_gate = threading.BoundedSemaphore(_sentinel_max_concurrency())
+_sentinel_extraction_gate = threading.BoundedSemaphore(sentinel_max_concurrency())
 _sentinel_cache_fill_lock = threading.Lock()
 
 
 def _extract_sentinel_uncached(proxy=None, persist=True, browser_headless: bool | None = None, device_id=None):
     mode = _sentinel_mode()
     if mode == "http" and not _http_fallback_enabled():
-        print("[!] Sentinel HTTP PoW mode is disabled; real SDK extraction is required")
+        _emit(_LOGGER, "[!] Sentinel HTTP PoW mode is disabled; real SDK extraction is required")
         return None
     providers = [mode] if mode != "auto" else ["quickjs"]
     attempted = 0
@@ -583,16 +602,16 @@ def _extract_sentinel_uncached(proxy=None, persist=True, browser_headless: bool 
         attempted += 1
         started = time.perf_counter()
         if provider == "quickjs":
-            print("[*] Extracting sentinel tokens via QuickJS SDK...")
+            _emit(_LOGGER, "[*] Extracting sentinel tokens via QuickJS SDK...")
             result = _extract_sentinel_quickjs(proxy, persist=persist, device_id=device_id)
         elif provider == "http":
-            print("[*] Extracting sentinel tokens via HTTP protocol...")
+            _emit(_LOGGER, "[*] Extracting sentinel tokens via HTTP protocol...")
             if device_id:
-                result = _extract_sentinel_http(proxy, persist=persist, device_id=device_id)
+                result = extract_sentinel_http(proxy, persist=persist, device_id=device_id)
             else:
-                result = _extract_sentinel_http(proxy, persist=persist)
+                result = extract_sentinel_http(proxy, persist=persist)
         else:
-            print("[*] Falling back to browser Sentinel extraction...")
+            _emit(_LOGGER, "[*] Falling back to browser Sentinel extraction...")
             browser_proxy = (
                 proxy.replace("socks5h://", "socks5://") if proxy and proxy.startswith("socks5h://") else proxy
             )
@@ -608,13 +627,11 @@ def _extract_sentinel_uncached(proxy=None, persist=True, browser_headless: bool 
             result.setdefault("sentinel_source", provider)
             return result
     if mode != "auto":
-        print(f"[!] Sentinel {mode} mode failed and fallback is disabled")
+        _emit(_LOGGER, f"[!] Sentinel {mode} mode failed and fallback is disabled")
     return None
 
 
-def _extract_sentinel(
-    proxy=None, force_fresh=False, persist=True, browser_headless: bool | None = None, device_id=None
-):
+def extract_sentinel(proxy=None, force_fresh=False, persist=True, browser_headless: bool | None = None, device_id=None):
     proxy = normalize_proxy_url(proxy or "") or None
     cached = _get_cached_sentinel(force_fresh=force_fresh)
     if cached:
@@ -656,7 +673,7 @@ def _extract_sentinel_cloakbrowser(browser_proxy, persist=True, headless=True, d
     try:
         from cloakbrowser import launch
     except ImportError:
-        print("[Error] pip install cloakbrowser")
+        _emit(_LOGGER, "[Error] pip install cloakbrowser")
         return None
 
     browser = launch(headless=bool(headless), humanize=True, proxy=browser_proxy)
@@ -677,19 +694,19 @@ def _extract_sentinel_cloakbrowser(browser_proxy, persist=True, headless=True, d
     except Exception as e:
         err_msg = str(e)
         if any(marker in err_msg for marker in ("ERR_PROXY", "ERR_TUNNEL", "ERR_CONNECTION")):
-            print(f"  [Error] Proxy connection failed: {_redact_proxy_url(browser_proxy)}")
-            print(f"  [Error] Please check if your proxy (Clash/V2Ray etc.) is running on the correct port.")
+            _emit(_LOGGER, f"  [Error] Proxy connection failed: {_redact_proxy_url(browser_proxy)}")
+            _emit(_LOGGER, f"  [Error] Please check if your proxy (Clash/V2Ray etc.) is running on the correct port.")
             browser.close()
             return None
         try:
             page.goto(page_url, wait_until="commit", timeout=120000)
         except Exception as e2:
-            print(f"  [Error] Page navigation failed: {_redact_proxy_text(e2, browser_proxy)}")
+            _emit(_LOGGER, f"  [Error] Page navigation failed: {_redact_proxy_text(e2, browser_proxy)}")
             browser.close()
             return None
 
     if "error" in page.url:
-        print(f"  [Error] Auth page returned error: {page.url[:200]}")
+        _emit(_LOGGER, f"  [Error] Auth page returned error: {page.url[:200]}")
         browser.close()
         return None
 
@@ -704,14 +721,14 @@ def _extract_sentinel_cloakbrowser(browser_proxy, persist=True, headless=True, d
             continue
         if title and "just a moment" not in title.lower():
             if cf_waited > 5:
-                print(f"  Cloudflare challenge resolved after {cf_waited}s")
+                _emit(_LOGGER, f"  Cloudflare challenge resolved after {cf_waited}s")
             break
         if cf_waited > 0 and cf_waited % 30 == 0:
-            print(f"  Waiting for Cloudflare challenge... ({cf_waited}s)")
+            _emit(_LOGGER, f"  Waiting for Cloudflare challenge... ({cf_waited}s)")
         cf_waited += 1
         time.sleep(1)
     else:
-        print("  [Error] Cloudflare challenge did not resolve in 180s")
+        _emit(_LOGGER, "  [Error] Cloudflare challenge did not resolve in 180s")
         browser.close()
         return None
 
@@ -728,10 +745,10 @@ def _extract_sentinel_cloakbrowser(browser_proxy, persist=True, headless=True, d
             pass
         time.sleep(1)
     if not sdk_loaded:
-        print("  SentinelSDK not loaded after 180s! Check proxy connectivity to auth.openai.com")
+        _emit(_LOGGER, "  SentinelSDK not loaded after 180s! Check proxy connectivity to auth.openai.com")
         browser.close()
         return None
-    print("  SentinelSDK loaded")
+    _emit(_LOGGER, "  SentinelSDK loaded")
 
     if device_id:
         try:
@@ -740,7 +757,7 @@ def _extract_sentinel_cloakbrowser(browser_proxy, persist=True, headless=True, d
                 str(device_id),
             )
         except Exception as exc:
-            print(f"  [!] Failed to apply persisted device id: {_redact_proxy_text(exc, browser_proxy)}")
+            _emit(_LOGGER, f"  [!] Failed to apply persisted device id: {_redact_proxy_text(exc, browser_proxy)}")
             browser.close()
             return None
     result = _collect_sentinel_tokens(page, ctx, persist=persist)
@@ -817,6 +834,16 @@ def _collect_sentinel_tokens(page, ctx, persist=True):
     return result
 
 
+# Backwards-compatible internal aliases for tests that inspect legacy names.
+_cookie_jar_header = cookie_jar_header
+_sentinel_device_id = sentinel_device_id
+_set_oai_did_cookie = set_oai_did_cookie
+_import_sentinel_cookies = import_sentinel_cookies
+_sentinel_frame_version = sentinel_frame_version
+_extract_sentinel_http = extract_sentinel_http
+_sentinel_max_concurrency = sentinel_max_concurrency
+_extract_sentinel = extract_sentinel
+
 # Wire one-way legacy fallback hook into sentinel.client without creating a
 # reverse import edge from Layer 4 (`sentinel`) to Layer 5 (`registration`).
-_sentinel_client.register_legacy_extractor(lambda **kwargs: _extract_sentinel(**kwargs))
+_sentinel_client.register_legacy_extractor(lambda **kwargs: extract_sentinel(**kwargs))

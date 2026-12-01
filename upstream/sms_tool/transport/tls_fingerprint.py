@@ -69,8 +69,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from .auth_headers import _device_seed, current_auth_fingerprint
+from ..kernel.native_loader import load_native_module
 
 logger = logging.getLogger(__name__)
+
+_NATIVE_TLS_FINGERPRINT = load_native_module(
+    "sms-kernel-rs", "sms_kernel_rs.tls_fingerprint", "RUST_ANYTHING_UNIT_TLS_FINGERPRINT"
+)
+_NATIVE_PERMUTE_EXTENSION_ORDER = getattr(_NATIVE_TLS_FINGERPRINT, "permute_extension_order", None)
 
 #: Extension id lists captured from the live ``curl_cffi`` presets
 #: (``scripts/tls_fingerprint_probe.py --capture``, curl_cffi 0.16.0; re-captured
@@ -187,6 +193,11 @@ def permute_extension_order(base: str, seed: str) -> str:
     shuffled by a seed-derived RNG.  The *set* is preserved exactly, which is
     what keeps the ClientHello a valid client of that family.
     """
+    if _NATIVE_PERMUTE_EXTENSION_ORDER is not None and isinstance(base, str) and isinstance(seed, str):
+        try:
+            return _NATIVE_PERMUTE_EXTENSION_ORDER(base, seed)
+        except UnicodeEncodeError:
+            pass
     parts = [part for part in str(base or "").split("-") if part]
     if len(parts) < 3 or not seed:
         return ""

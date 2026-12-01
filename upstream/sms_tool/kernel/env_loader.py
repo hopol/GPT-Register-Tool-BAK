@@ -11,6 +11,10 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from .native_loader import load_native_module
+
+_NATIVE_ENV_LOADER = load_native_module("sms-kernel-rs", "sms_kernel_rs.env_loader", "RUST_ANYTHING_UNIT_ENV_LOADER")
+_NATIVE_PARSE_LINES = getattr(_NATIVE_ENV_LOADER, "_parse_lines", None)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -60,6 +64,8 @@ def _decode_value(raw: str) -> str:
 
 
 def _parse_lines(lines: list[str]) -> dict[str, str]:
+    if _NATIVE_PARSE_LINES is not None and isinstance(lines, list) and all(isinstance(line, str) for line in lines):
+        return _NATIVE_PARSE_LINES(lines)
     values: dict[str, str] = {}
     for raw_line in lines:
         line = raw_line.strip()

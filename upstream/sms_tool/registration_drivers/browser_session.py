@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
 import os
-import sys
 import time
-from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import unquote, urlsplit
 
@@ -17,29 +14,13 @@ from ..proxy.entry import normalize_proxy_url
 from .browser_flow.decisions import DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH
 from .data_saver import BrowserDataSaverConfig, BrowserDataSaverHandle, install_playwright_data_saver
 from .stealth import apply_playwright_stealth
+from ..kernel.native_loader import load_native_module
 
 _LOGGER = logging.getLogger(__name__)
 
-
-def _load_native_playwright_proxy() -> Any | None:
-    mode = str(os.environ.get("RUST_ANYTHING_MODE") or "").strip().lower()
-    unit_mode = str(os.environ.get("RUST_ANYTHING_UNIT_PLAYWRIGHT_PROXY") or "").strip().lower()
-    if mode in {"old", "original"} or unit_mode in {"old", "original"}:
-        return None
-    pkg_dir = Path(__file__).resolve().parents[2] / "rust" / "playwright-proxy-rs" / "python"
-    if pkg_dir.is_dir():
-        pkg_str = str(pkg_dir)
-        if pkg_str not in sys.path:
-            sys.path.insert(0, pkg_str)
-    try:
-        return importlib.import_module("playwright_proxy_rs")
-    except (ImportError, OSError):
-        if mode in {"new", "rust"} or unit_mode in {"new", "rust"}:
-            raise
-        return None
-
-
-_NATIVE_PLAYWRIGHT_PROXY_MOD = _load_native_playwright_proxy()
+_NATIVE_PLAYWRIGHT_PROXY_MOD = load_native_module(
+    "sms-registration-rs", "sms_registration_rs.playwright_proxy", "RUST_ANYTHING_UNIT_PLAYWRIGHT_PROXY"
+)
 _NATIVE_PLAYWRIGHT_PROXY = getattr(_NATIVE_PLAYWRIGHT_PROXY_MOD, "_playwright_proxy", None)
 _NATIVE_SCALAR_TYPES = (str, type(None), bool, int, float)
 
@@ -211,8 +192,8 @@ class PlaywrightBrowserSession:
                 shutdown = getattr(item, "stop", None) if item is self._playwright else getattr(item, "close", None)
                 if callable(shutdown):
                     shutdown()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("browser session probe/cleanup ignored: %s", exc)
         self.page = None
         self.context = None
         self.browser = None
@@ -236,8 +217,8 @@ class PlaywrightBrowserSession:
         if self.context is not None:
             try:
                 self.context.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("browser session probe/cleanup ignored: %s", exc)
         self.page = None
         self.context = None
         self.stealth_status = {"playwright_stealth": False}
@@ -343,8 +324,8 @@ class PlaywrightBrowserSession:
         self.page = max(reversed(candidates), key=score)
         try:
             self.page.bring_to_front()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.debug("browser session probe/cleanup ignored: %s", exc)
         return self.page
 
     @staticmethod
@@ -372,8 +353,8 @@ class PlaywrightBrowserSession:
             try:
                 if self._is_chatgpt_url(str(self.page.url or "")):
                     return True
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("browser session probe/cleanup ignored: %s", exc)
             if self.switch_to_chatgpt_page():
                 return True
             if time.monotonic() >= deadline:
@@ -384,8 +365,8 @@ class PlaywrightBrowserSession:
         except Exception:
             try:
                 self.page.evaluate("window.stop()")
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.debug("browser session probe/cleanup ignored: %s", exc)
         try:
             return self._is_chatgpt_url(str(self.page.url or ""))
         except Exception:

@@ -8,46 +8,26 @@ thread-local fingerprint state at every worker entry.
 from __future__ import annotations
 
 import base64
-import importlib
 import json
-import os
 import re
-import sys
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from ..transport.fingerprint_pool import shared_fingerprint_pool
-from ..proxy.entry import normalize_proxy_url
-from ..proxy.entry import infer_region, rebuild_proxy_credentials
+from ..proxy.entry import USER_SID_RE, infer_region, normalize_proxy_url, rebuild_proxy_credentials
+from ..kernel.native_loader import load_native_module
 
-
-def _load_native_account_identity() -> Any | None:
-    mode = str(os.environ.get("RUST_ANYTHING_MODE") or "").strip().lower()
-    unit_mode = str(os.environ.get("RUST_ANYTHING_UNIT_ACCOUNT_IDENTITY") or "").strip().lower()
-    if mode in {"old", "original"} or unit_mode in {"old", "original"}:
-        return None
-    pkg_dir = Path(__file__).resolve().parents[2] / "rust" / "account-identity-rs" / "python"
-    if pkg_dir.is_dir():
-        pkg_str = str(pkg_dir)
-        if pkg_str not in sys.path:
-            sys.path.insert(0, pkg_str)
-    try:
-        return importlib.import_module("account_identity_rs")
-    except (ImportError, OSError):
-        if mode in {"new", "rust"} or unit_mode in {"new", "rust"}:
-            raise
-        return None
-
-
-_NATIVE_ACCOUNT_IDENTITY = _load_native_account_identity()
+_NATIVE_ACCOUNT_IDENTITY = load_native_module(
+    "sms-accounts-rs", "sms_accounts_rs.account_identity", "RUST_ANYTHING_UNIT_ACCOUNT_IDENTITY"
+)
 _NATIVE_PROXY_EGRESS_KEY = getattr(_NATIVE_ACCOUNT_IDENTITY, "proxy_egress_key", None)
+_NATIVE_CHATGPT_ACCOUNT_ID_FROM_TOKEN = getattr(_NATIVE_ACCOUNT_IDENTITY, "chatgpt_account_id_from_token", None)
 _NATIVE_SCALAR_TYPES = (str, type(None), bool, int, float)
 
 
 IDENTITY_VERSION = 1
-_USER_SID_RE = re.compile(r"(?<=-sid-)[A-Za-z0-9]+(?=-t-|-|$)")
+_USER_SID_RE = USER_SID_RE
 _KOOKEEY_PASSWORD_RE = re.compile(r"^(?P<base>.+?)-(?P<cc>[A-Za-z]{2})-(?P<sid>[A-Za-z0-9]+)-(?P<ttl>\d+[smhd])$")
 
 
@@ -286,11 +266,20 @@ def _restore_session(base_proxy: str, affinity: Mapping[str, Any]) -> str:
 
 
 def _canonical_fingerprint_key(value: Any) -> str:
-    key = str(value or "").strip().lower().split("_", 1)[0]
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return ""
     try:
         from ..transport.auth_headers import AUTH_FINGERPRINT_PROFILES
 
-        return key if key in AUTH_FINGERPRINT_PROFILES else ""
+        if raw in AUTH_FINGERPRINT_PROFILES:
+            return raw
+        candidate = raw
+        while "_" in candidate:
+            candidate = candidate.rsplit("_", 1)[0]
+            if candidate in AUTH_FINGERPRINT_PROFILES:
+                return candidate
+        return ""
     except Exception:
         return ""
 
@@ -323,6 +312,8 @@ def chatgpt_account_id_from_token(value: Any) -> str:
     copies in ``account_promotion`` and ``account_liveness`` are thin shims over
     this function so the claim path cannot drift between probes.
     """
+    if _NATIVE_CHATGPT_ACCOUNT_ID_FROM_TOKEN is not None and isinstance(value, str):
+        return _NATIVE_CHATGPT_ACCOUNT_ID_FROM_TOKEN(value)
     if isinstance(value, Mapping):
         return str(value.get("chatgpt_account_id") or value.get("chatgptAccountId") or "").strip()
     token = str(value or "").strip()

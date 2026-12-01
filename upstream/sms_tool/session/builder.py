@@ -6,6 +6,12 @@ shape consumed by the rest of the toolchain (CPA import, quota refresh, etc.).
 """
 
 import time
+from ..kernel.native_loader import load_native_module
+
+_NATIVE_SESSION_BUILDER = load_native_module(
+    "sms-accounts-rs", "sms_accounts_rs.session_builder", "RUST_ANYTHING_UNIT_SESSION_BUILDER"
+)
+_NATIVE_SESSION_TOKEN_FROM_COOKIE_HEADER = getattr(_NATIVE_SESSION_BUILDER, "_session_token_from_cookie_header", None)
 
 
 def _extract_nested(data, *keys):
@@ -30,6 +36,8 @@ def _session_token_from_cookie_header(cookie_header):
     without this the stored ``session_token`` column was empty for every
     chunked cookie.
     """
+    if _NATIVE_SESSION_TOKEN_FROM_COOKIE_HEADER is not None and isinstance(cookie_header, str):
+        return _NATIVE_SESSION_TOKEN_FROM_COOKIE_HEADER(cookie_header)
     chunks = {}
     for part in str(cookie_header or "").split(";"):
         name, sep, value = part.strip().partition("=")
@@ -41,6 +49,18 @@ def _session_token_from_cookie_header(cookie_header):
             if name.startswith(prefix + ".") and name[len(prefix) + 1 :].isdigit():
                 chunks[int(name[len(prefix) + 1 :])] = value
     return "".join(chunks[index] for index in sorted(chunks))
+
+
+_UNUSED_AUTH_SESSION_KEYS = ("marketingEligibility",)
+
+
+def compact_auth_session(auth_session):
+    """Return ``auth_session`` without large unused OpenAI payload blobs."""
+    if not isinstance(auth_session, dict):
+        return auth_session
+    if not any(key in auth_session for key in _UNUSED_AUTH_SESSION_KEYS):
+        return auth_session
+    return {k: v for k, v in auth_session.items() if k not in _UNUSED_AUTH_SESSION_KEYS}
 
 
 def build_session_file(data):
@@ -142,7 +162,7 @@ def build_session_file(data):
         "identity_context": data.get("identity_context") or {},
         "auth_session_logging_id": data.get("auth_session_logging_id") or "",
         "cookie_header": data.get("cookie_header") or response.get("cookie_header") or "",
-        "auth_session": auth_session,
+        "auth_session": compact_auth_session(auth_session),
         "paypal": paypal,
         "payment_method": payment_method,
         "paypal_status": paypal_status,

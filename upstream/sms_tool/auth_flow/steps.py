@@ -26,6 +26,7 @@ from ..transport.auth_wire import (  # noqa: F401
 )
 from . import deps
 from ..kernel.flags import section_flag
+from ..kernel.native_loader import load_native_module
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +48,22 @@ _CC_CAPS = "login_methods"
 #: toggle's mechanism line and the request builder cannot drift.
 _TURB_CC_CAPS = "login_methods chatgpt_login_finalizer_v1"
 _TURB_AUTH_RETURN_TARGET = "chatgpt_home"
+_NATIVE_SCALAR_TYPES = (str, type(None), bool, int, float)
+
+_NATIVE_AUTH_FLOW_STEPS = load_native_module(
+    "sms-registration-rs", "sms_registration_rs.auth_flow_steps", "RUST_ANYTHING_UNIT_AUTH_FLOW_STEPS"
+)
+_NATIVE_IS_CHATGPT_AUTH_LOGIN_LANDING = getattr(_NATIVE_AUTH_FLOW_STEPS, "_is_chatgpt_auth_login_landing", None)
+_NATIVE_IS_SIGNUP_PASSWORD_PAGE = getattr(_NATIVE_AUTH_FLOW_STEPS, "_is_signup_password_page", None)
+_NATIVE_IS_SIGNUP_PASSWORD_STEP = getattr(_NATIVE_AUTH_FLOW_STEPS, "_is_signup_password_step", None)
+_NATIVE_IS_EMAIL_VERIFICATION_STEP = getattr(_NATIVE_AUTH_FLOW_STEPS, "_is_email_verification_step", None)
+_NATIVE_SO_TOKEN_FLOW = getattr(_NATIVE_AUTH_FLOW_STEPS, "so_token_flow", None)
+_NATIVE_SAME_FLOW_SO_TOKEN = getattr(_NATIVE_AUTH_FLOW_STEPS, "same_flow_so_token", None)
 
 
 def _is_chatgpt_auth_login_landing(url):
+    if _NATIVE_IS_CHATGPT_AUTH_LOGIN_LANDING is not None and (url is None or isinstance(url, str)):
+        return bool(_NATIVE_IS_CHATGPT_AUTH_LOGIN_LANDING(url))
     parsed = urlparse(url or "")
     host = (parsed.netloc or "").lower()
     path = (parsed.path or "").rstrip("/").lower()
@@ -58,6 +72,8 @@ def _is_chatgpt_auth_login_landing(url):
 
 def _is_signup_password_page(url):
     """Return True only for the concrete signup password page."""
+    if _NATIVE_IS_SIGNUP_PASSWORD_PAGE is not None and (url is None or isinstance(url, str)):
+        return bool(_NATIVE_IS_SIGNUP_PASSWORD_PAGE(url))
     parsed = urlparse(url or "")
     host = (parsed.netloc or "").lower()
     path = (parsed.path or "").rstrip("/").lower()
@@ -65,6 +81,8 @@ def _is_signup_password_page(url):
 
 
 def _is_signup_password_step(url):
+    if _NATIVE_IS_SIGNUP_PASSWORD_STEP is not None and (url is None or isinstance(url, str)):
+        return bool(_NATIVE_IS_SIGNUP_PASSWORD_STEP(url))
     parsed = urlparse(url or "")
     host = (parsed.netloc or "").lower()
     path = (parsed.path or "").rstrip("/").lower()
@@ -74,6 +92,8 @@ def _is_signup_password_step(url):
 
 
 def _is_email_verification_step(url):
+    if _NATIVE_IS_EMAIL_VERIFICATION_STEP is not None and (url is None or isinstance(url, str)):
+        return bool(_NATIVE_IS_EMAIL_VERIFICATION_STEP(url))
     parsed = urlparse(url or "")
     host = (parsed.netloc or "").lower()
     path = (parsed.path or "").rstrip("/").lower()
@@ -690,6 +710,8 @@ def so_token_flow(token):
     because the only safe action on an unknown flow is to leave the token alone
     (see :func:`same_flow_so_token`).
     """
+    if _NATIVE_SO_TOKEN_FLOW is not None and isinstance(token, _NATIVE_SCALAR_TYPES):
+        return str(_NATIVE_SO_TOKEN_FLOW(token))
     try:
         payload = json.loads(str(token or ""))
     except (TypeError, ValueError):
@@ -716,6 +738,12 @@ def same_flow_so_token(token, expected_flow):
     behaviour on evidence we do not have (the same "no evidence, do not act"
     rule ``otp_dispatch_verdict`` follows).
     """
+    if (
+        _NATIVE_SAME_FLOW_SO_TOKEN is not None
+        and isinstance(token, _NATIVE_SCALAR_TYPES)
+        and isinstance(expected_flow, _NATIVE_SCALAR_TYPES)
+    ):
+        return _NATIVE_SAME_FLOW_SO_TOKEN(token, expected_flow)
     declared = so_token_flow(token)
     if declared and declared != str(expected_flow or "").strip():
         return ""

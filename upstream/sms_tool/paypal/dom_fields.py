@@ -11,9 +11,15 @@ import contextlib
 import random
 import re
 import time
+from ..kernel.native_loader import load_native_module
+
+_NATIVE_PAYPAL_DOM = load_native_module("sms-payment-rs", "sms_payment_rs.paypal_dom", "RUST_ANYTHING_UNIT_PAYPAL_DOM")
+_NATIVE_VALUE_MATCHES = getattr(_NATIVE_PAYPAL_DOM, "_value_matches", None)
 
 
 def _value_matches(actual: str | None, expected: str | None) -> bool:
+    if _NATIVE_VALUE_MATCHES is not None and isinstance(actual, str) and isinstance(expected, str):
+        return bool(_NATIVE_VALUE_MATCHES(actual, expected))
     actual_s = str(actual or "").strip()
     expected_s = str(expected or "").strip()
     if not expected_s:
