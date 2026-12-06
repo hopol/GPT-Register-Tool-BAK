@@ -26,6 +26,7 @@ from .protocol_codec import (
     expected_amount_minor,
     normalize_card,
     payment_page_settled,
+    project_elements_context,
     rv_timestamp_from_script,
     scrub_card_secrets,
     stripe_checkout_id,
@@ -66,11 +67,18 @@ class HostedCheckoutProtocolClient:
     ) -> None:
         self.proxy = str(proxy or "").strip()
         self.timeout = max(5, int(timeout or 30))
+        self._owns_http = session is None
         self.http = session if session is not None else _new_session(self.proxy)
         self._sleep = sleep_fn or time.sleep
         headers: Any = getattr(self.http, "headers", None)
         if headers is not None and hasattr(headers, "update"):
             headers.update({"Origin": OPENAI_PAY_BASE, "Referer": f"{OPENAI_PAY_BASE}/"})
+
+    def close(self) -> None:
+        if self._owns_http:
+            closer = getattr(self.http, "close", None)
+            if callable(closer):
+                closer()
 
     def _stripe_url(self, path: str) -> str:
         clean = str(path or "").lstrip("/")
@@ -86,9 +94,16 @@ class HostedCheckoutProtocolClient:
         attempts = 1 if submitted else 3
         url = self._stripe_url(path)
         caller = getattr(self.http, method.lower())
+        req_kwargs = dict(kwargs)
+        if method.upper() == "POST" and req_kwargs.get("data") is not None:
+            # curl_cffi defaults raw str form bodies to application/octet-stream without an explicit header.
+            merged_headers = dict(req_kwargs.get("headers") or {})
+            if not any(str(k).lower() == "content-type" for k in merged_headers):
+                merged_headers["Content-Type"] = "application/x-www-form-urlencoded"
+            req_kwargs["headers"] = merged_headers
         for attempt in range(attempts):
             try:
-                response = caller(url, timeout=self.timeout, **kwargs)
+                response = caller(url, timeout=self.timeout, **req_kwargs)
             except (OSError, RuntimeError, ValueError) as exc:
                 if not submitted and attempt + 1 < attempts:
                     self._sleep(0.6 * (attempt + 1))
@@ -294,6 +309,7 @@ class HostedCheckoutProtocolClient:
                 "_stripe_version": HOSTED_ELEMENTS_VERSION,
             },
         )
+        elements_ctx = project_elements_context(elements)
         if billing.get("country"):
             refresh: dict[str, str] = {"key": publishable_key, "eid": eid}
             for field in ("country", "state", "postal_code", "line1", "city"):
@@ -317,8 +333,12 @@ class HostedCheckoutProtocolClient:
             "eid": eid,
             "amount_minor": amount,
             "currency": code,
-            "checkout_config_id": quoted["checkout_config_id"],
-            "elements_session_id": str(elements.get("session_id") or ""),
+            "checkout_config_id": quoted["checkout_config_id"] or elements_ctx["config_id"],
+            "elements_session_id": elements_ctx["session_id"],
+            "elements_config_id": elements_ctx["config_id"],
+            "elements_context": elements_ctx,
+            "passive_captcha_present": elements_ctx["passive_captcha_present"],
+            "passive_captcha_site_key": elements_ctx["passive_captcha_site_key"],
             "client_session_id": device["client_session_id"],
             "guid": device["guid"],
             "muid": device["muid"],
@@ -454,7 +474,7 @@ class HostedCheckoutProtocolClient:
             "client_attribution_metadata[payment_method_selection_flow]": "merchant_specified",
             "client_attribution_metadata[checkout_config_id]": str(context.get("checkout_config_id") or ""),
             "link_brand": "link",
-            "passive_captcha_ekey": "",
+            "passive_captcha_ekey": str(context.get("passive_captcha_ekey") or ""),
         }
         timing = str(context.get("rv_timestamp") or rv_timestamp or "")
         if timing:
@@ -499,12 +519,15 @@ class HostedCheckoutProtocolClient:
         except ProtocolPaymentError as exc:
             if exc.stripe_code != "checkout_amount_mismatch":
                 return {}, self._outcome_from_confirm_error(exc)
-        refreshed = self.quote(
-            session_id=cs_id,
-            publishable_key=publishable_key,
-            billing=resolved_billing,
-            currency=resolved_currency,
-        )
+        try:
+            refreshed = self.quote(
+                session_id=cs_id,
+                publishable_key=publishable_key,
+                billing=resolved_billing,
+                currency=resolved_currency,
+            )
+        except ProtocolPaymentError as quote_exc:
+            return {}, self._outcome_from_confirm_error(quote_exc)
         ctx["amount_minor"] = refreshed["amount_minor"]
         if refreshed.get("eid"):
             ctx["eid"] = refreshed["eid"]
@@ -555,9 +578,12 @@ class HostedCheckoutProtocolClient:
                     error_code="missing_payment_method",
                     error_stage="validation",
                 )
+            tokenize_billing = dict(resolved_billing)
+            if not tokenize_billing.get("email") and ctx.get("customer_email"):
+                tokenize_billing["email"] = str(ctx["customer_email"])
             pm_id = self.tokenize_card(
                 card=card,
-                billing=resolved_billing,
+                billing=tokenize_billing,
                 publishable_key=publishable_key,
                 session_id=cs_id,
                 checkout_config_id=ctx["checkout_config_id"],
@@ -629,7 +655,10 @@ class HostedCheckoutProtocolClient:
             "message": message,
             "failure_detail": failure_detail,
             "rv_timestamp_present": bool(ctx.get("rv_timestamp")),
+            "passive_captcha_present": bool(ctx.get("passive_captcha_present")),
         }
+        if ctx.get("elements_session_id"):
+            result["elements_session_id"] = str(ctx["elements_session_id"])
         if state == "unknown":
             result["requires_reconciliation"] = True
             result["side_effect_started"] = True

@@ -309,7 +309,8 @@ def test_preflight_cache_reuses_recent_success_and_evicts_on_failure():
     rp.clear_preflight_cache()
 
 
-def test_remail_default_otp_timeout_is_tightened_to_120s():
+def test_remail_default_otp_timeout_is_tightened_to_60s():
+    from sms_tool.auth_flow import otp as auth_flow_otp
     from sms_tool.registration.handlers import RegistrationEmailWorkflow
 
     wf = RegistrationEmailWorkflow.__new__(RegistrationEmailWorkflow)
@@ -318,10 +319,12 @@ def test_remail_default_otp_timeout_is_tightened_to_120s():
         email_cfg={},
         mailbox=SimpleNamespace(provider="remail"),
     )
-    assert wf._otp_poll_timeout() == 120
+    assert wf._otp_poll_timeout() == 60
+    assert auth_flow_otp._default_otp_timeout(wf.runtime.mailbox) == 60
 
     wf.runtime.mailbox = SimpleNamespace(provider="icloud_url")
     assert wf._otp_poll_timeout() == 300
+    assert auth_flow_otp._default_otp_timeout(wf.runtime.mailbox) == 300
 
     wf.runtime.mailbox = SimpleNamespace(provider="remail")
     wf.runtime.otp.email_cfg = {"otp_timeout": 240}
@@ -562,7 +565,7 @@ def test_account_pipeline_timing_and_router_remail_default_timeout():
         mailbox_router.poll_email_otp(SimpleNamespace(provider="remail"))
         mailbox_router.poll_email_otp(SimpleNamespace(provider="icloud_url"))
         mailbox_router.poll_email_otp(SimpleNamespace(provider="remail"), timeout=0)
-    assert seen_timeouts == [120, 300, 0]
+    assert seen_timeouts == [60, 300, 0]
 
 
 def test_persist_registration_result_skips_deep_liveness_for_response_access_token_probe(tmp_path):
@@ -911,3 +914,989 @@ def test_select_static_pool_publishes_verified_gateway_geo_to_shared_resolver():
     assert resolved.source == "cache"
     assert geo_probe_calls["n"] == 0
     reset_shared_geo_resolver()
+
+
+def test_async_promotion_queue_disables_ipc_events_and_preflights_once():
+    calls: list[dict[str, Any]] = []
+
+    def fake_check_promotions(emails, *, emit_batch_events=True, skip_preflight=False, **_k):
+        calls.append(
+            {
+                "emails": list(emails),
+                "emit_batch_events": emit_batch_events,
+                "skip_preflight": skip_preflight,
+            }
+        )
+        return {
+            "ok": True,
+            "results": [{"email": emails[0], "promotion_status": "Free·无优惠", "promotion_state": "free"}],
+        }
+
+    ctx = cast(
+        "RegistrationCommandContext",
+        SimpleNamespace(
+            check_registered_promotions=fake_check_promotions,
+        ),
+    )
+    args = SimpleNamespace(check_promotion_after_registration=True, refresh_timeout=20)
+    m1: dict[str, Any] = {}
+    m2: dict[str, Any] = {}
+    with reg_cmd.AsyncPromotionQueue(args, ctx, max_workers=1) as queue:
+        assert queue.submit("one@example.test", m1) is True
+        assert queue.submit("two@example.test", m2) is True
+        assert queue.drain() == 2
+
+    assert len(calls) == 2
+    assert calls[0]["emit_batch_events"] is False
+    assert calls[0]["skip_preflight"] is False
+    assert calls[1]["emit_batch_events"] is False
+    assert calls[1]["skip_preflight"] is True
+
+
+def test_send_email_otp_reuses_passwordless_send_client_auth_session():
+    from sms_tool.registration import otp_stages
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "oai-client-auth-session": {
+                    "passwordless_email_otp_send_pending": False,
+                    "email_verification_mode": "passwordless_signup",
+                }
+            }
+
+    session = SimpleNamespace(cookies=SimpleNamespace(get=lambda _name: None))
+    state = RegistrationRuntimeState(
+        username="otp@example.test",
+        auth_base="https://auth.openai.com",
+        base_headers={},
+        session=session,
+        proxy="",
+    )
+    dump_calls = {"n": 0}
+
+    def fake_dump(*_a, **_k):
+        dump_calls["n"] += 1
+        return {"client_auth_session_keys": ["workspace"]}
+
+    ops = SimpleNamespace(
+        request_with_retry=Mock(return_value=FakeResp()),
+        _json_or_raw=lambda r, limit=500: r.json(),
+        auth_impersonate=lambda: "chrome136",
+        openai_auth_headers=lambda *_a, **_k: {},
+        _email_otp_send_url=lambda _reg: "https://auth.openai.com/email-verification",
+        _fetch_client_auth_session_dump=fake_dump,
+        _resolve_otp_send_mode=lambda *_a, **_k: "resend",
+    )
+    wf = SimpleNamespace(
+        r=ops,
+        runtime=state,
+        config={"registration": {"passwordless_explicit_send_otp": True}},
+        _password_lane_active=lambda: False,
+        _issue_sentinel=lambda *_a, **_k: SimpleNamespace(token="sent-tok"),
+        _abort=lambda reason: (_ for _ in ()).throw(AssertionError(f"unexpected abort: {reason}")),
+        _persist_checkpoint=Mock(),
+        _install_edge_challenge_hook=Mock(),
+    )
+
+    otp_stages.send_email_otp(cast("RegistrationWorkflow", wf))
+    assert dump_calls["n"] == 0
+    assert state.otp_send_dump.get("client_auth_session_keys")
+
+
+def test_extract_sentinel_skips_post_sentinel_think_stage_in_rust_runner_mode():
+    from sms_tool.registration import identity_stages
+
+    think_stages: list[str] = []
+
+    for backend in ("node_sdk", "legacy"):
+        think_stages.clear()
+        state = RegistrationRuntimeState(username="sent@example.test", proxy="")
+        ops = SimpleNamespace(
+            _extract_sentinel=lambda **_k: {"oai_did": "did-legacy", "sentinel_source": "legacy"},
+            _sentinel_device_id=lambda data: str((data or {}).get("oai_did") or ""),
+            think_stage=lambda name, *_a, **_k: think_stages.append(name),
+        )
+        wf = SimpleNamespace(
+            r=ops,
+            runtime=state,
+            config={},
+            input_sentinel=None,
+            browser_headless=True,
+            _device_context=lambda _u: {"device_id": "did-rust"},
+            _abort=lambda reason: (_ for _ in ()).throw(AssertionError(f"unexpected abort: {reason}")),
+        )
+        with patch("sms_tool.sentinel.sentinel_backend", return_value=backend):
+            identity_stages.extract_sentinel(cast("RegistrationWorkflow", wf))
+        if backend == "node_sdk":
+            assert think_stages == []
+        else:
+            assert think_stages == ["post_sentinel"]
+
+
+def test_registration_think_stage_interrupts_promptly_on_cancel():
+    import pytest
+
+    from sms_tool.registration import cancel, orchestrator
+
+    cancel.clear_registration_cancel()
+    try:
+        cancel.request_registration_cancel()
+        t0 = time.monotonic()
+        with pytest.raises(cancel.RegistrationCancelled):
+            orchestrator._registration_think_stage(
+                "post_sentinel",
+                {"registration": {"humanize": {"enabled": True, "factor": 1.0}}},
+            )
+        assert time.monotonic() - t0 < 1.0
+    finally:
+        cancel.clear_registration_cancel()
+
+
+def test_prune_stale_registration_checkpoints_respects_stage_ttls(tmp_path):
+    from sms_tool.store import checkpoints
+
+    config = {
+        "chatgpt": {},
+        "storage": {"sqlite_path": str(tmp_path / "accounts.sqlite3")},
+        "runtime": {"directory": str(tmp_path)},
+    }
+    now = int(time.time())
+    checkpoints.init_database(runtime_config=config)
+    conn = checkpoints._connect(runtime_config=config)
+    try:
+        rows = [
+            ("old-pre@example.test", "mailbox_ready", now - 10 * 86400),
+            ("fresh-pre@example.test", "mailbox_ready", now - 2 * 86400),
+            ("old-post@example.test", "at_probe_pending", now - 40 * 86400),
+            ("mid-post@example.test", "at_probe_pending", now - 10 * 86400),
+        ]
+        for email, state_name, ts in rows:
+            conn.execute(
+                """
+                INSERT INTO registration_checkpoints (email, state, payload_json, updated_at)
+                VALUES (?, ?, '{}', ?)
+                """,
+                (email, state_name, ts),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    pruned = checkpoints.prune_stale_registration_checkpoints(runtime_config=config)
+    assert pruned == 2
+
+    conn = checkpoints._connect(runtime_config=config)
+    try:
+        remaining = {row[0] for row in conn.execute("SELECT email FROM registration_checkpoints").fetchall()}
+    finally:
+        conn.close()
+    assert remaining == {"fresh-pre@example.test", "mid-post@example.test"}
+
+
+def test_async_promotion_queue_preflight_lock_serializes_concurrent_workers():
+    import threading
+
+    lock = threading.Lock()
+    calls: list[dict[str, Any]] = []
+
+    def fake_check_promotions(emails, *, emit_batch_events=True, skip_preflight=False, **_k):
+        if not skip_preflight:
+            time.sleep(0.05)
+        with lock:
+            calls.append(
+                {
+                    "emails": list(emails),
+                    "emit_batch_events": emit_batch_events,
+                    "skip_preflight": skip_preflight,
+                }
+            )
+        return {
+            "ok": True,
+            "results": [{"email": emails[0], "promotion_status": "Free·无优惠", "promotion_state": "free"}],
+        }
+
+    ctx = cast(
+        "RegistrationCommandContext",
+        SimpleNamespace(check_registered_promotions=fake_check_promotions),
+    )
+    args = SimpleNamespace(check_promotion_after_registration=True, refresh_timeout=20)
+    with reg_cmd.AsyncPromotionQueue(args, ctx, max_workers=3) as queue:
+        for i in range(3):
+            assert queue.submit(f"concurrent-{i}@example.test", {}) is True
+        assert queue.drain() == 3
+
+    assert len(calls) == 3
+    assert sum(1 for c in calls if c["skip_preflight"] is False) == 1
+    assert sum(1 for c in calls if c["skip_preflight"] is True) == 2
+    assert reg_cmd._promotion_queue_workers(SimpleNamespace(workers=1)) == 2
+    assert reg_cmd._promotion_queue_workers(SimpleNamespace(workers=3)) == 3
+    assert reg_cmd._promotion_queue_workers(SimpleNamespace(workers=8)) == 4
+
+
+def test_protocol_finalize_and_persist_populate_registration_driver(tmp_path):
+    from sms_tool.registration import finalize as reg_finalize
+
+    s = RegistrationRuntimeState(
+        success=True,
+        username="drv@example.test",
+        proxy="",
+        access_token="at-drv",
+        auth_body={},
+        auth_session={"cookie_header": ""},
+        at_probe={"status_code": 200},
+        device_id="did-drv",
+        session_logging_id="log-drv",
+        twofa_result={"ok": False},
+    )
+    ops = SimpleNamespace(
+        _oauth_result_summary=lambda _v: {},
+        _mailbox_snapshot=lambda _v: {},
+        _timing_summary=lambda: {"total_seconds": 1.0, "steps": {}},
+        _retain_registration_checkpoint=lambda *_a: False,
+    )
+    wf: Any = SimpleNamespace(
+        r=ops,
+        runtime=s,
+        config={},
+        proxy_metadata={},
+        device_identity={},
+        post_process_result=None,
+        persistence=SimpleNamespace(clear_checkpoint=lambda *_a, **_k: None),
+        machine=SimpleNamespace(transition=lambda *_a: None, snapshot=lambda: {}),
+        _fingerprint_geo_metadata=lambda: {},
+        _persist_checkpoint=lambda *_a: None,
+    )
+    finalized = reg_finalize.finalize(wf)
+    assert finalized["registration_driver"] == "protocol"
+
+    from sms_tool.config import current_config_data
+
+    cfg = {
+        **dict(current_config_data()),
+        "storage": {"sqlite_path": str(tmp_path / "drv.sqlite3")},
+        "account_health": {"post_registration_enabled": False},
+    }
+    saved_payloads: list[dict[str, Any]] = []
+    ctx = reg_cmd.RegistrationCommandContext(
+        proxy_pool_values=lambda _a: [],
+        load_mailbox_pool=lambda _a: [],
+        run_batch=lambda **_k: [],
+        run_email=lambda **_k: {},
+        build_session_file=lambda d: (
+            saved_payloads.append(dict(d)),
+            {"email": d["email"], "success": True, "access_token": d["access_token"]},
+        )[1],
+        save_results=lambda *_a, **_k: {},
+        check_registered_promotions=lambda *_a, **_k: {},
+        import_registered_accounts=lambda *_a, **_k: None,
+        registration_phone_pool=lambda _a: None,
+        upsert_account=lambda _d, *, json_path=None: True,
+        database_path=lambda: tmp_path / "drv.sqlite3",
+        runtime_file=lambda name: tmp_path / name,
+        runtime_config=cfg,
+    )
+    args = SimpleNamespace(
+        registration_batch_id="drv-persist-check",
+        registration_mode="protocol",
+        registration_driver="",
+        check_promotion_after_registration=False,
+        import_cpa=False,
+        workers=1,
+        proxy=None,
+        refresh_timeout=20,
+    )
+    data = {"success": True, "email": "drv@example.test", "access_token": "at-drv"}
+    with patch("sms_tool.accounts.account_health_queue.enqueue_post_registration_checks", return_value=[]):
+        reg_cmd.persist_registration_result(args, data, tmp_path, ctx)
+    assert data["registration_driver"] == "protocol"
+    assert saved_payloads and saved_payloads[0]["registration_driver"] == "protocol"
+
+
+def test_plan_type_resolves_from_account_type_and_mark_promotion_status(tmp_path):
+    import base64
+    import json
+
+    from sms_tool.store import accounts as store_accounts
+    from sms_tool.store import markers as store_markers
+
+    cfg = {
+        "chatgpt": {},
+        "storage": {"sqlite_path": str(tmp_path / "plan.sqlite3")},
+        "runtime": {"directory": str(tmp_path)},
+    }
+    payload_b64 = (
+        base64.urlsafe_b64encode(json.dumps({"https://api.openai.com/auth": {"chatgpt_plan_type": "free"}}).encode())
+        .decode()
+        .rstrip("=")
+    )
+    jwt_token = f"hdr.{payload_b64}.sig"
+
+    # 1. Registration payload carries hardcoded plan_type="unknown" while JWT gives "free"
+    assert store_accounts.upsert_account(
+        {
+            "email": "plan-test@example.test",
+            "success": True,
+            "status": "registered",
+            "plan_type": "unknown",
+            "access_token": jwt_token,
+        },
+        runtime_config=cfg,
+    )
+    row = store_accounts.get_account_record("plan-test@example.test", runtime_config=cfg)
+    assert row is not None
+    assert row["account_type"] == "free"
+    assert row["plan_type"] == "free"
+
+    # 2. A later partial upsert with plan_type="unknown" does not clobber the known plan
+    assert store_accounts.upsert_account(
+        {"email": "plan-test@example.test", "success": True, "plan_type": "unknown"},
+        runtime_config=cfg,
+    )
+    row2 = store_accounts.get_account_record("plan-test@example.test", runtime_config=cfg)
+    assert row2 is not None and row2["plan_type"] == "free"
+
+    # 3. mark_promotion_status syncs current_plan_type into accounts.plan_type
+    assert store_markers.mark_promotion_status(
+        "plan-test@example.test",
+        promotion_status="Plus",
+        promotion_result={"ok": True, "current_plan_type": "plus"},
+        promotion_state="subscribed",
+        runtime_config=cfg,
+    )
+    row3 = store_accounts.get_account_record("plan-test@example.test", runtime_config=cfg)
+    assert row3 is not None and row3["plan_type"] == "plus"
+
+
+def test_coupon_probe_retries_once_on_transient_transport_error_and_reuses_session(monkeypatch):
+    from sms_tool.accounts import account_promotion
+
+    attempts = {"team": 0}
+    monkeypatch.setattr(account_promotion.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(account_promotion, "CFG", {})
+
+    def fake_get(url, **_kwargs):
+        if "team-1-month-free" in url:
+            attempts["team"] += 1
+            if attempts["team"] == 1:
+                raise RuntimeError("Failed to perform, curl: (56) Proxy CONNECT aborted")
+            return SimpleNamespace(status_code=200, json=lambda: {"coupon": "team-1-month-free", "state": "eligible"})
+        if "check_coupon" in url:
+            return SimpleNamespace(status_code=200, json=lambda: {"state": "ineligible"})
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "accounts": {
+                    "default": {
+                        "account": {"plan_type": "free", "account_id": "acc-1"},
+                        "entitlement": {"has_active_subscription": False},
+                    }
+                }
+            },
+        )
+
+    with patch.object(account_promotion.curl_requests, "get", side_effect=fake_get):
+        result = account_promotion.check_account_promotion(
+            {"access_token": "at", "chatgpt_account_id": "acc-1"},
+            proxy="http://exit.example:8080",
+            coupon_probe=True,
+            team_coupon_probe=True,
+        )
+    assert attempts["team"] == 2
+    assert result["team_coupon"]["ok"] is True
+    assert result["team_trial_eligible"] is True
+
+    # Verify _promotion_http_session opens/closes one Session when curl_requests.get is unpatched
+    created: list[Any] = []
+
+    class _FakeSession:
+        def __init__(self):
+            self.closed = False
+            created.append(self)
+
+        def close(self):
+            self.closed = True
+
+    with patch.object(account_promotion.curl_requests, "Session", _FakeSession):
+        with account_promotion._promotion_http_session(None) as sess:
+            assert sess is created[0]
+            assert sess.closed is False
+        assert created[0].closed is True
+
+
+def test_async_promotion_queue_unblocks_waiters_immediately_after_preflight():
+    leader_probe_release = threading.Event()
+    follower_started = threading.Event()
+    calls: list[dict[str, Any]] = []
+    lock = threading.Lock()
+
+    def fake_check_promotions(emails, *, emit_batch_events=True, skip_preflight=False, on_preflight_done=None, **_k):
+        with lock:
+            calls.append({"email": emails[0], "skip_preflight": skip_preflight})
+        if not skip_preflight:
+            if on_preflight_done is not None:
+                on_preflight_done()
+            # Leader stays inside its account probe until follower proves it started concurrently!
+            assert follower_started.wait(timeout=2.0), "follower blocked on leader's account probe"
+            leader_probe_release.set()
+        else:
+            follower_started.set()
+            leader_probe_release.wait(timeout=2.0)
+        return {"ok": True, "results": [{"email": emails[0], "promotion_status": "Free·无优惠"}]}
+
+    ctx = cast("RegistrationCommandContext", SimpleNamespace(check_registered_promotions=fake_check_promotions))
+    args = SimpleNamespace(check_promotion_after_registration=True, refresh_timeout=20)
+    with reg_cmd.AsyncPromotionQueue(args, ctx, max_workers=2) as queue:
+        queue.submit("leader@example.test", {})
+        queue.submit("follower@example.test", {})
+        assert queue.drain() == 2
+
+    assert sum(1 for c in calls if c["skip_preflight"] is False) == 1
+    assert sum(1 for c in calls if c["skip_preflight"] is True) == 1
+
+    # Guard against CLI wrapper stripping AsyncPromotionQueue keyword flags
+    from sms_tool import cli
+
+    forwarded: dict[str, Any] = {}
+
+    def _capture(*args, **kwargs):
+        forwarded.update(kwargs)
+        return {"ok": True}
+
+    cb = lambda: None
+    with patch("sms_tool.commands.registration.check_registered_promotions", side_effect=_capture):
+        cli._check_registered_promotions(
+            ["a@example.test"],
+            workers=1,
+            emit_batch_events=False,
+            skip_preflight=True,
+            on_preflight_done=cb,
+        )
+    assert forwarded["emit_batch_events"] is False
+    assert forwarded["skip_preflight"] is True
+    assert forwarded["on_preflight_done"] is cb
+
+
+def test_proxy_health_tracker_prunes_legacy_rows_without_updated_at(tmp_path):
+    import json
+
+    from sms_tool.proxy.health import ProxyHealthTracker
+
+    now = time.time()
+    path = tmp_path / "proxy_health.json"
+    path.write_text(
+        json.dumps(
+            {
+                "legacy-idle.example:8080": {"success": 12, "failure": 0, "cooldown_until": 0, "last_error": ""},
+                "legacy-cooling.example:8080": {"success": 0, "failure": 3, "cooldown_until": now + 600},
+                "recent.example:8080": {"success": 5, "failure": 0, "cooldown_until": 0, "updated_at": now - 60},
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracker = ProxyHealthTracker({}, path=path)
+    tracker.record("http://fresh.example:8080", ok=True)
+
+    stored = tracker._read()
+    assert "legacy-idle.example:8080" not in stored
+    assert "legacy-cooling.example:8080" in stored
+    assert "recent.example:8080" in stored
+    assert "fresh.example:8080" in stored
+
+
+def test_select_registration_proxy_pool_stays_quiet_when_dynamic_generation_disabled(monkeypatch):
+    import sms_tool.proxy.dynamic as dynamic
+    from sms_tool.registration import batch_runner
+
+    printed: list[str] = []
+    monkeypatch.setattr(batch_runner, "safe_print", lambda msg, *_a, **_k: printed.append(str(msg)))
+
+    monkeypatch.setattr(
+        dynamic,
+        "generate_pool_report",
+        lambda config=None, **kwargs: dynamic.GenerationOutcome([], "disabled"),
+    )
+    selected = batch_runner.select_registration_proxy_pool(["http://static:1"])
+    assert selected.dynamic_generation == {"used": False, "count": 0, "reason": "disabled"}
+    assert not any("Dynamic proxy generation produced no eligible exit" in line for line in printed)
+
+    monkeypatch.setattr(
+        dynamic,
+        "generate_pool_report",
+        lambda config=None, **kwargs: dynamic.GenerationOutcome([], "asn_mismatch"),
+    )
+    batch_runner.select_registration_proxy_pool(["http://static:1"])
+    assert any("asn_mismatch" in line for line in printed)
+
+
+def test_follow_continue_url_skips_homepage_html_once_nextauth_session_cookie_set():
+    from sms_tool.transport import http_utils
+
+    seen_urls: list[str] = []
+
+    class _FakeCookies:
+        def __init__(self):
+            self._items: dict[str, str] = {}
+
+        def get_dict(self):
+            return dict(self._items)
+
+    session = SimpleNamespace(cookies=_FakeCookies())
+
+    def fake_request(_sess, _method, url, **_kwargs):
+        seen_urls.append(url)
+        if "/api/auth/callback/openai" in url:
+            session.cookies._items["__Secure-next-auth.session-token"] = "tok-123"
+            return SimpleNamespace(status_code=302, url=url, headers={"Location": "/"}, text="")
+        return SimpleNamespace(status_code=200, url=url, headers={}, text="<html>heavy homepage</html>")
+
+    with (
+        patch(
+            "sms_tool.transport.http_utils.CFG",
+            {"chatgpt": {"auth_base_url": "https://auth.test", "chat_base_url": "https://chat.test"}},
+        ),
+        patch("sms_tool.transport.http_utils.auth_impersonate", lambda: "chrome136"),
+        patch("sms_tool.transport.http_utils.request_with_retry", side_effect=fake_request),
+    ):
+        resp = http_utils.follow_continue_url(
+            session,
+            "https://chat.test/api/auth/callback/openai?code=abc",
+            {"User-Agent": "test"},
+            referer="https://auth.test/about-you",
+            label="Create account continue",
+            stop_on_chat_session=True,
+        )
+
+    assert resp is not None and resp.status_code == 302
+    assert seen_urls == ["https://chat.test/api/auth/callback/openai?code=abc"]
+
+
+def test_poll_otp_with_settle_uses_progressive_initial_ramp_for_slow_interval(monkeypatch):
+    from sms_tool.mailbox import poll as mailbox_poll
+
+    sleeps: list[float] = []
+    calls = {"n": 0}
+    monkeypatch.setattr(mailbox_poll.time, "sleep", lambda s: sleeps.append(round(s, 3)))
+
+    def fetch():
+        calls["n"] += 1
+        if calls["n"] >= 4:
+            return {"otp": "654321", "received_ts": 100}
+        return None
+
+    code = mailbox_poll._poll_otp_with_settle(fetch, timeout=30, interval=2.0, settle_seconds=0.0, progressive=True)
+    assert code == "654321"
+    assert sleeps == [0.8, 1.2, 2.0]
+
+    sleeps.clear()
+    calls["n"] = 0
+    code_fixed = mailbox_poll._poll_otp_with_settle(
+        fetch, timeout=30, interval=2.0, settle_seconds=0.0, progressive=False
+    )
+    assert code_fixed == "654321"
+    assert sleeps == [2.0, 2.0, 2.0]
+
+
+def test_rola_proxy_affinity_restore_and_egress_key_keep_distinct_sessions():
+    from sms_tool.accounts.account_identity import proxy_egress_key
+    from sms_tool.proxy.routing import _restore_session, proxy_affinity
+
+    p1 = "socks5h://SYNTHACCT7tbr_1-country-us:pw@gate.rola.vip:2000"
+    p2 = "socks5h://SYNTHACCT7tbr_10-country-us:pw@gate.rola.vip:2000"
+    aff1 = proxy_affinity(p1, pool_index=0)
+    aff2 = proxy_affinity(p2, pool_index=9)
+    assert aff1["session_kind"] == "rola_sid" and aff1["session_id"] == "1"
+    assert aff2["session_kind"] == "rola_sid" and aff2["session_id"] == "10"
+    assert _restore_session(p1, aff2) == p2
+    assert proxy_egress_key(p1) == "socks5h://gate.rola.vip:2000|sid=1"
+    assert proxy_egress_key(p2) == "socks5h://gate.rola.vip:2000|sid=10"
+    with patch("sms_tool.accounts.account_identity._NATIVE_PROXY_EGRESS_KEY", None):
+        assert proxy_egress_key(p1) == "socks5h://gate.rola.vip:2000|sid=1"
+        assert proxy_egress_key(p2) == "socks5h://gate.rola.vip:2000|sid=10"
+
+
+def test_resolve_proxy_scheme_caches_by_endpoint_and_respects_invalidation():
+    from sms_tool.registration import preflight
+
+    preflight.clear_scheme_cache()
+    calls = {"n": 0}
+
+    def fake_reachable(candidate: str, _url: str) -> bool:
+        calls["n"] += 1
+        return candidate.startswith("socks5h://")
+
+    with patch.object(preflight, "_proxy_scheme_reachable", side_effect=fake_reachable):
+        first = preflight._resolve_proxy_scheme("socks5h://u1:p@gw.rola.test:2000", use_cache=True)
+        second = preflight._resolve_proxy_scheme("socks5h://u2:p@gw.rola.test:2000", use_cache=True)
+        assert first == "socks5h://u1:p@gw.rola.test:2000"
+        assert second == "socks5h://u2:p@gw.rola.test:2000"
+        assert calls["n"] == 1
+        preflight.invalidate_scheme_cache("socks5h://u1:p@gw.rola.test:2000")
+        preflight._resolve_proxy_scheme("socks5h://u3:p@gw.rola.test:2000", use_cache=True)
+        assert calls["n"] == 2
+    preflight.clear_scheme_cache()
+
+
+def test_pre_auth_retries_twice_and_resets_curl_handle_on_transport_drop():
+    from sms_tool.registration import auth_stages
+
+    p0 = "socks5h://SYNTHACCT7tbr_1-country-us:pw@gate.rola.vip:2000"
+    resets = {"n": 0}
+    calls = {"n": 0}
+
+    class FakeCurl:
+        def reset(self) -> None:
+            resets["n"] += 1
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.proxies = {"http": p0, "https": p0}
+            self.curl = FakeCurl()
+
+    def fake_request(_session, _method, url, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise ConnectionError("curl: (35) Recv failure: Connection was reset")
+        if url.endswith("/api/auth/csrf"):
+            return SimpleNamespace(status_code=200, json=lambda: {"csrfToken": "ok"})
+        return SimpleNamespace(status_code=200, text="ok")
+
+    runtime = RegistrationRuntimeState(
+        proxy=p0,
+        session=FakeSession(),
+        chat_base="https://chatgpt.com",
+        auth_base="https://auth.openai.com",
+        registration_mode="passwordless",
+        device_id="did-1",
+        session_logging_id="log-1",
+        flow_invocation_id="flow-1",
+    )
+    ops = SimpleNamespace(
+        request_with_retry=fake_request,
+        chatgpt_headers=lambda *a, **k: {},
+        nextauth_headers=lambda *a, **k: {},
+        auth_impersonate=lambda: "chrome146",
+    )
+    wf = SimpleNamespace(r=ops, runtime=runtime, _reference_lane_active=lambda: False)
+    resp = auth_stages._prime_and_fetch_csrf(wf)
+    assert resp.status_code == 200
+    assert resets["n"] == 2
+    assert runtime.proxy != p0
+
+
+def test_mailbox_no_code_circuit_breaker_in_batch_and_pulse():
+    from sms_tool.kernel.circuit_breaker import BatchCircuitBreaker
+    from sms_tool.registration.pulse import PulseConfig, run_pulse_batch
+
+    breaker = BatchCircuitBreaker(threshold=3, mailbox_no_code_threshold=3)
+    # Bare mailbox failures still do not trip the environment breaker
+    for _ in range(5):
+        assert breaker.record("mailbox") is False
+    # Consecutive mailbox_side_no_code failures trip the dedicated counter
+    assert breaker.record("mailbox", error="email_otp_poll_timeout:mailbox_side_no_code") is False
+    assert breaker.record("mailbox", error="email_otp_poll_timeout:mailbox_side_no_code") is False
+    assert breaker.record("mailbox", error="email_otp_poll_timeout:mailbox_side_no_code") is True
+    assert breaker.tripped_class == "mailbox_no_code"
+    assert breaker.consecutive == 3
+
+    ran: list[int] = []
+    results = run_pulse_batch(
+        6,
+        run_one_fn=lambda i: (
+            ran.append(i) or i,
+            {"success": False, "error": "email_otp_poll_timeout:mailbox_side_no_code"},
+        ),
+        workers=1,
+        pulse_config=PulseConfig(
+            enabled=True,
+            wave_size=2,
+            wave_delay_seconds=0,
+            canary_enabled=False,
+            mailbox_no_code_threshold=2,
+        ),
+    )
+    assert ran == [0, 1]
+    assert all(r["error"] == "mailbox_no_code_circuit_open" for r in results[2:])
+
+
+def test_failure_audit_fields_populated_and_old_dead_end_pruned(tmp_path):
+    from sms_tool.registration import finalize
+    from sms_tool.registration.retry_guard import RegistrationRetryGuard, _STALE_DEAD_END_TTL_SECONDS
+
+    wf: Any = SimpleNamespace(
+        runtime=SimpleNamespace(proxy="socks5h://SYNTHACCT7tbr_1-country-us:pw@gate.rola.vip:2000"),
+        input_proxy="",
+    )
+    result: dict[str, Any] = {"success": False, "error": "email_otp_poll_timeout:mailbox_side_no_code"}
+    with (
+        patch.object(finalize, "current_auth_fingerprint", return_value={"impersonate": "chrome152"}),
+        patch.object(finalize, "_sentinel_version", return_value="20260810913b"),
+    ):
+        finalize.populate_failure_audit_fields(wf, result)
+    assert result["auth_fingerprint_profile"] == "chrome152"
+    assert result["registration_country"] == "US"
+    assert result["sentinel_version"] == "20260810913b"
+
+    guard = RegistrationRetryGuard({}, path=tmp_path / "guard.json")
+    now = int(time.time())
+    guard._write(
+        {
+            "ancient@example.com": {
+                "dead_end": True,
+                "dead_end_reason": "user_already_exists",
+                "last_attempt_at": now - _STALE_DEAD_END_TTL_SECONDS - 100,
+            },
+            "recent@example.com": {
+                "dead_end": True,
+                "dead_end_reason": "user_already_exists",
+                "last_attempt_at": now - 60,
+            },
+        }
+    )
+    guard.mark_dead_end("new@example.com", reason="user_already_exists")
+    rows = guard._read()
+    assert "ancient@example.com" not in rows
+    assert "recent@example.com" in rows
+    assert "new@example.com" in rows
+
+
+def test_at_probe_complete_checkpoint_resumes_and_enrolls_2fa(monkeypatch):
+    from sms_tool.registration import resume as registration_resume
+
+    saved = {
+        "email": "resume-2fa@example.test",
+        "registration_state": "at_probe_complete",
+        "access_token": "tok-live",
+        "device_id": "did-resume",
+        "auth_headers": {"user-agent": "ua"},
+        "session_cookies": [{"name": "c1", "value": "v1", "domain": "chatgpt.com", "path": "/", "secure": True}],
+    }
+
+    class FakePersistence:
+        def get_checkpoint(self, email, runtime_config=None):
+            return {"state": "at_probe_complete", "payload": dict(saved)}
+
+    loaded = checkpoint.load_resumable_checkpoint(FakePersistence(), "resume-2fa@example.test", {})
+    assert loaded is not None
+    assert loaded["access_token"] == "tok-live"
+
+    fake_session = SimpleNamespace(cookies=SimpleNamespace(jar=CookieJar()))
+    monkeypatch.setattr(registration_resume, "_new_registration_session", Mock(return_value=fake_session))
+
+    stages: list[str] = []
+    rt = RegistrationRuntimeState(
+        username="resume-2fa@example.test",
+        mailbox=SimpleNamespace(email="resume-2fa@example.test"),
+        proxy="socks5h://127.0.0.1:1080",
+    )
+
+    def _run_stage(state, _label, handler):
+        stages.append(state.value)
+        return handler()
+
+    wf: Any = SimpleNamespace(
+        runtime=rt,
+        input_mailbox=rt.mailbox,
+        persistence=FakePersistence(),
+        config={},
+        enroll_2fa=True,
+        r=SimpleNamespace(openai_auth_headers=Mock(return_value={})),
+        _install_edge_challenge_hook=Mock(),
+        _run_stage=_run_stage,
+        probe_access_token=Mock(),
+        _set_outcome=lambda: setattr(rt, "success", True),
+        post_signup_warmup=Mock(),
+        obtain_oauth_refresh_token=Mock(),
+        enroll_totp=Mock(side_effect=lambda: setattr(rt, "totp_secret", "JBSWY3DPEHPK3PXP")),
+        finalize=Mock(return_value={"success": True, "totp_secret": "JBSWY3DPEHPK3PXP"}),
+    )
+
+    res = registration_resume.resume_post_create(wf)
+    assert res == {"success": True, "totp_secret": "JBSWY3DPEHPK3PXP"}
+    assert stages == ["access_token_probe", "totp_enroll", "finalize"]
+    assert rt.session is fake_session
+    assert len(list(fake_session.cookies.jar)) == 1
+
+    # Checkpoint payload round-trips totp_secret so a crash before finalize never loses it.
+    payload_with_totp = checkpoint.build_checkpoint_payload(rt, lambda: {})
+    assert payload_with_totp["totp_secret"] == "JBSWY3DPEHPK3PXP"
+    restored = RegistrationRuntimeState()
+    checkpoint.apply_resume_payload(restored, payload_with_totp)
+    assert restored.totp_secret == "JBSWY3DPEHPK3PXP"
+
+
+def test_batch_circuit_breaker_reclaims_parked_remail_mailboxes(monkeypatch, tmp_path):
+    from sms_tool.mailbox import reclaim
+    from sms_tool.mailbox.types import MailboxAccount
+    from sms_tool.registration import batch_runner
+    from sms_tool.registration.pulse import PulseConfig
+
+    monkeypatch.setattr(batch_runner, "ensure_batch_sentinel_readiness", lambda _cfg, _drv: "local")
+    monkeypatch.setattr(batch_runner, "select_registration_proxy_pool", lambda pool, _proxy: list(pool))
+    monkeypatch.setattr(
+        batch_runner,
+        "CFG",
+        {
+            "email_registration": {"sentinel_prewarm_window": 0},
+            "registration": {
+                "batch_circuit_breaker_enabled": True,
+                "batch_circuit_breaker_threshold": 5,
+                "batch_mailbox_no_code_threshold": 2,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        "sms_tool.registration.pulse.PulseConfig.from_config",
+        classmethod(lambda cls, _cfg: PulseConfig(enabled=False)),
+    )
+
+    for target_success in (0, 3):
+        ledger = tmp_path / f"mailbox_reclaim_{target_success}.txt"
+        monkeypatch.setattr(reclaim, "reclaim_pool_path", lambda _cfg=None, _ledger=ledger: _ledger)
+        mailboxes = [
+            MailboxAccount(
+                email=f"parked{i}@example.test",
+                provider="remail",
+                token=f"svc-tok-{i}",
+                order_no=f"OR{i}",
+                purchase_id=str(100 + i),
+            )
+            for i in range(4)
+        ]
+        attempted: set[str] = set()
+
+        def fake_run_email(**kwargs):
+            mb = kwargs["mailbox"]
+            attempted.add(mb.email)
+            return {
+                "success": False,
+                "email": mb.email,
+                "error": "email_otp_poll_timeout:mailbox_side_no_code",
+                "failure_class": "mailbox",
+                "retryable": False,
+            }
+
+        results = batch_runner.run_batch_impl(
+            count=4,
+            mailboxes=mailboxes,
+            workers=1 if target_success == 0 else 2,
+            max_attempts=1,
+            retry_delay_seconds=0.0,
+            run_email_func=fake_run_email,
+            registration_driver="protocol",
+            target_success=target_success,
+        )
+
+        assert any(r.get("batch_circuit_breaker_tripped") for r in results)
+        saved_emails = reclaim.reclaimed_emails(ledger)
+        unattempted = {mb.email for mb in mailboxes} - attempted
+        assert unattempted
+        # Every parked (unconsumed) mailbox must land in the reclaim ledger regardless of target_success.
+        assert unattempted <= saved_emails
+        if target_success == 0:
+            assert unattempted == {"parked2@example.test", "parked3@example.test"}
+
+    # Attempted mailbox_side_no_code failure also lands in the reclaim ledger via record_failed_mailbox_purchase.
+    from sms_tool.registration.result import record_failed_mailbox_purchase
+
+    no_code_ledger = tmp_path / "mailbox_reclaim_nocode.txt"
+    monkeypatch.setattr(reclaim, "reclaim_pool_path", lambda _cfg=None: no_code_ledger)
+    fake_wf = SimpleNamespace(
+        runtime=SimpleNamespace(
+            mailbox=MailboxAccount(
+                email="nocode@example.test",
+                provider="remail",
+                token="svc-tok-nocode",
+                order_no="OR-NC",
+                purchase_id="777",
+            )
+        ),
+        config={},
+    )
+    status = record_failed_mailbox_purchase(
+        fake_wf,
+        {"failure_class": "mailbox", "error": "email_otp_poll_timeout:mailbox_side_no_code"},
+    )
+    assert status == reclaim.STATUS_RECORDED
+    assert "nocode@example.test" in reclaim.reclaimed_emails(no_code_ledger)
+
+
+def test_otp_validate_409_recovers_when_session_already_advanced_to_about_you():
+    from sms_tool.registration import otp_stages
+
+    class _AbortExc(RuntimeError):
+        pass
+
+    advanced_dump = {
+        "client_auth_session_keys": [
+            "about_you_training_disclaimer_variant",
+            "email_verification_mode",
+            "passwordless_email_otp_send_pending",
+        ],
+        "signals": {
+            "client_auth_session.passwordless_email_otp_send_pending": False,
+        },
+    }
+    error_409 = {
+        "endpoint": "/api/accounts/email-otp/validate",
+        "status": 409,
+        "body": {"error": {"code": "invalid_state", "message": "Your sign-in session is no longer valid."}},
+    }
+
+    def _make_wf(dump_payload, probe_response):
+        rt = RegistrationRuntimeState(
+            auth_base="https://auth.openai.com",
+            base_headers={"User-Agent": "test"},
+            email_code="123456",
+            document_navigation_id="nav-1",
+            session=SimpleNamespace(),
+        )
+        follow_mock = Mock(return_value=probe_response)
+        r_ops = SimpleNamespace(
+            _validate_email_otp=Mock(return_value=(False, error_409)),
+            _is_wrong_email_otp_code=Mock(return_value=False),
+            _fetch_client_auth_session_dump=Mock(return_value=dump_payload),
+            _follow_continue_url=follow_mock,
+        )
+
+        def _abort(msg):
+            raise _AbortExc(msg)
+
+        wf: Any = SimpleNamespace(runtime=rt, r=r_ops, config={}, _abort=_abort)
+        return wf, follow_mock
+
+    # 1. Session already carries about_you key & /about-you probe lands 200 -> recovers without aborting.
+    wf_ok, follow_ok = _make_wf(
+        advanced_dump,
+        SimpleNamespace(status_code=200, url="https://auth.openai.com/about-you?auth_page=ok123"),
+    )
+    otp_stages.validate_email_otp(wf_ok)
+    assert wf_ok.runtime.otp_data["recovered_from_409"] is True
+    assert "/about-you" in wf_ok.runtime.otp_data["continue_url"]
+    assert follow_ok.call_count == 1
+
+    # 2. Dump lacks about_you marker -> aborts immediately without probing /about-you.
+    wf_no_key, follow_no_key = _make_wf(
+        {"client_auth_session_keys": ["email_verification_mode"], "signals": {}},
+        SimpleNamespace(status_code=200, url="https://auth.openai.com/about-you"),
+    )
+    try:
+        otp_stages.validate_email_otp(wf_no_key)
+        raise AssertionError("expected abort when session did not advance")
+    except _AbortExc as exc:
+        assert "email_otp_validate:" in str(exc)
+    assert follow_no_key.call_count == 0
+
+    # 3. Dump has marker, but /about-you probe redirects away -> aborts safely.
+    wf_redir, follow_redir = _make_wf(
+        advanced_dump,
+        SimpleNamespace(status_code=200, url="https://auth.openai.com/log-in"),
+    )
+    try:
+        otp_stages.validate_email_otp(wf_redir)
+        raise AssertionError("expected abort when /about-you probe redirected away")
+    except _AbortExc as exc:
+        assert "email_otp_validate:" in str(exc)
+    assert follow_redir.call_count == 1

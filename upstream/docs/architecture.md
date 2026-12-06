@@ -113,7 +113,7 @@ Recompute the exact form before adding a row here.
 | `payment/catalog` ↔ `payment/flow` | `flow` reads `catalog.PAYMENT_METHODS`; `catalog.validate_catalog_consistency()` reads `flow.FLOW_PROFILES` | Same reason as above, for the flow vocabulary. |
 | `transport/auth_headers` ↔ `transport/http_backend` | `auth_headers` filters impersonation profiles through `http_backend`; `http_backend` reads profile tables and current impersonation from `auth_headers` | Both sides stay function-local so `auth_headers` remains transport-agnostic on lightweight CLI paths and neither module closes the cycle at import time. |
 
-*Retired cycles (now one-way `deferred` / `provider` edges):* `payment/routing` ↔ `paypal/proxy` was broken when `paypal/proxy` switched to leaf `payment/method_config` and stage-proxy health moved to `proxy/stage_health`; the five-module cycle through `proxy/routing` → `accounts/account_identity` was broken when `fingerprint_pool` moved to `proxy/entry`; and `registration/sentinel_tokens` ↔ `sentinel/client` became one-way (`provider`) when `sentinel/client` retired its legacy `_extract_sentinel` fallback in favor of native Rust FFI.
+*Retired cycles (now one-way `deferred` / `provider` edges):* `payment/routing` ↔ `paypal/proxy` was broken when `paypal/proxy` switched to Layer-5 leaf `kernel/payment_contract` and stage-proxy health moved to `proxy/stage_health` (the interim `payment/method_config.py` re-export shell was retired); the five-module cycle through `proxy/routing` → `accounts/account_identity` was broken when `fingerprint_pool` moved to `proxy/entry`; and `registration/sentinel_tokens` ↔ `sentinel/client` became one-way (`provider`) when `sentinel/client` retired its legacy `_extract_sentinel` fallback in favor of native Rust FFI.
 
 Any further lazy edge that closes a cycle must be added here with the same
 evidence, or refactored so the edge disappears. `tests/governance/test_delayed_import_ratchet.py`
@@ -162,7 +162,7 @@ that exercises it. If a script ever needs diagnostics, this is a one-line revert
 `tests/` is deliberately **not** in the ignore list. `pi-lens` already keeps test
 files out of the review graph by file role (upstream #260), so ignoring the tree
 would buy the graph nothing while removing LSP diagnostics and symbol search from
-340 test files the operator navigates daily.
+the test suite the operator navigates daily.
 
 **Auto-formatting is off** (`"format": {"enabled": false}`). `pi-lens` runs a
 deferred formatter over every file it edits. On 2026-10-10 that reformatted four
@@ -209,13 +209,13 @@ above.
 <!-- ratchet-numbers:begin architecture -->
 | Measure | Value |
 | --- | --- |
-| Module-level cross-directory edges | 538 |
-| Directory pairs | 133 |
-| Mutual pairs / minority-direction edges | 13 / 25 |
-| Delayed cross-directory edges | 310 |
-| Delayed imports in the package | 450 (baseline 450) |
-| Functions at or above 150 lines | 28 (frozen, `scripts/function_length_ratchet.py`) |
-| Claimed tracked `sms_tool` modules | 309 of 309 (0 unclaimed, 38 directory-map groups) |
+| Module-level cross-directory edges | 579 |
+| Directory pairs | 126 |
+| Mutual pairs / minority-direction edges | 7 / 19 |
+| Delayed cross-directory edges | 305 |
+| Delayed imports in the package | 445 (baseline 445) |
+| Functions at or above 150 lines | 27 (frozen, `scripts/function_length_ratchet.py`) |
+| Claimed tracked `sms_tool` modules | 310 of 310 (0 unclaimed, 38 directory-map groups) |
 <!-- ratchet-numbers:end architecture -->
 
 `tests/config/test_pilens_scope_config.py` pins the scope and the formatting
@@ -241,8 +241,14 @@ foreground commands.
 more file" adds no edge on day one, only a place where the next edge can be born,
 so a new root module needs a decision recorded here before the baseline grows.
 
+**2026-12-02 — Mutual-pair decoupling (10 → 7), canonical `load_native_module` imports, single-source `CURRENCY_MAP`, and `rust/`/`native/` doc-scan coverage.**
+Routed all 27 transitive/attribute `load_native_module` piggyback imports directly to `sms_tool/kernel/native_loader.py` (dropping the unused re-export shells in `observability/diagnostics.py` and `registration/batch_helpers.py`). Downshifted shared `PaymentResult` / 30-market `BILLING_REGIONS` + `EXTRA_MARKET_PROFILES` + `MARKET_CURRENCY_MAP` into `kernel/payment_contract.py`, pure `classify_edge_response` / `edge_challenge_verdict` into `kernel/error_classification.py`, and read-only `mailbox_registration_status` / `read_retry_guard_dead_end_emails` into `kernel/account_terminal.py`, breaking three mutual directory pairs (`sms_tool <-> payment`, `proxy <-> transport`, `desktop <-> registration`; mutual pairs 10 → 7, minority edges 22 → 19, ordered pairs 128 → 126, non-payment importers 7 → 6, broad-except budget 665 → 661) and unifying `payment/wire.py::CURRENCY_MAP` with `protocol_codec.BILLING_REGIONS` and `checkout_contract.COUNTRY_BROWSER_PROFILES`. Extended `scripts/docs_consistency_scan.py` to police `rust/` and `native/` (including `.rs` paths), added `docs/specs/README.md`, and cleared drifted prose in `docs/directory-map.md`, `docs/current/ui-architecture.md`, and `sms_tool/payment/protocol_codec.py`.
+
+**2026-12-02 — Kernel vocabulary downshifts, retired payment compat shells, shared `sms-py-common`, and Wave 19–20 PyO3 migrations.**
+Moved the cross-layer promotion-state, payment-catalog/method-config, and terminal-account vocabularies into Layer-5 `sms_tool/kernel/{promotion_states,payment_contract,account_terminal}.py` and retired the transitional `payment/promotion_states.py` and `payment/method_config.py` re-export shells, breaking three mutual directory pairs (`payment <-> store`, `desktop <-> mailbox`, `desktop <-> phone`; mutual pairs 13 → 10, minority edges 25 → 22, delayed cross-directory edges 310 → 302). Consolidated duplicated PyO3 support helpers (`js`, `pyconv`, `pyerr`, `pynum`) from all five domain crates into workspace crate `rust/sms-py-common/` and landed Waves 19–20 (5 crates · 82 units · 160 functions · 26,446 recorded cases · 0 `unsafe`), alongside protocol registration optimizations (adaptive OTP polling, quarantine TTL pruning, checkpoint resume) and WPF 60 FPS GPU-transform sidebar/interaction hardening.
+
 **2026-11-28 — Cargo workspace consolidation, driver-vocabulary kernel downshift, and stage-proxy decoupling.**
-All 67 `rust/*-rs/` PyO3 crates (127 functions, 21,972 recorded cases) now build under a single shared Cargo workspace (`rust/Cargo.toml` + `rust/Cargo.lock`), verified in one pass by `scripts/rust_crates_guard.py --cargo-check`. The registration-driver vocabulary (`RegistrationDriver`, `DRIVERS`, `KNOWN_DRIVER_ALIASES`, `normalize_registration_driver`) moved from `registration_drivers/base.py` into `kernel/driver_env.py`, removing `config/schema.py`'s delayed upward imports into `registration_drivers`, eliminating the `sms_tool/registration -> sms_tool/registration_drivers` mutual directory edge, and extending `scripts/kernel_boundary_ratchet.py` to enforce zero application module-scope imports inside `sms_tool/config/`. Neutral stage-proxy health and geo-probe caching (`StageProxyState`, `ProxyProbeResult`, `proxy_state_from_config`) moved from `paypal/proxy.py` to `proxy/stage_health.py` (re-exported identically from `paypal/proxy.py`), root `start_proxy_pool.py` and `verify_proxy.py` became thin compatibility entrypoints over `scripts/`, and `scripts/docs_consistency_scan.py` auto-discovers every `docs/current/*.md` and `docs/adr/*.md` document.
+All 67 `rust/*-rs/` PyO3 crates (127 functions, 21,972 recorded cases) now build under a single shared Cargo workspace (`rust/Cargo.toml` + `rust/Cargo.lock`), verified in one pass by `scripts/rust_crates_guard.py --cargo-check`. The registration-driver vocabulary (`RegistrationDriver`, `DRIVERS`, `KNOWN_DRIVER_ALIASES`, `normalize_registration_driver`) moved from `registration_drivers/base.py` into `kernel/driver_env.py`, removing `config/schema.py`'s delayed upward imports into `registration_drivers`, eliminating the `sms_tool/registration -> sms_tool/registration_drivers` mutual directory edge, and extending `scripts/kernel_boundary_ratchet.py` to enforce zero application module-scope imports inside `sms_tool/config/`. Neutral stage-proxy health and geo-probe caching (`StageProxyState`, `ProxyProbeResult`, `proxy_state_from_config`) moved from `paypal/proxy.py` to `proxy/stage_health.py` (re-exported identically from `paypal/proxy.py`), standalone proxy CLIs moved to `scripts/start_proxy_pool.py` and `scripts/verify_proxy.py`, and `scripts/docs_consistency_scan.py` auto-discovers every `docs/current/*.md` and `docs/adr/*.md` document.
 
 **2026-11-27 — Root trim to 7 modules, zero allow-listed inward edges, and monolith splits.**
 Four remaining domain/kernel modules left the `sms_tool/` root (`batch_circuit_breaker.py` →

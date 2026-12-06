@@ -542,10 +542,40 @@ def test_summary_facts_are_pinned():
         # ordered_pairs=133, mutual_pairs=13, minority_edges=25 unchanged).
         # 2026-12-02: 539 -> 538 (-1) after merging two `from ..proxy.entry`
         # statements in `accounts/account_identity.py` into one.
-        "total_module_edges": 538,
-        "ordered_pairs": 133,
-        "mutual_pairs": 13,
-        "minority_edges": 25,
+        # 2026-12-02 (promotion_states kernel downshift): 538 -> 539 (+1 strictly
+        # inward Layer 5 compatibility re-export `payment/promotion_states ->
+        # kernel/promotion_states`), ordered_pairs 133 -> 130 (-3: accounts->payment,
+        # desktop->payment, store->payment all removed), mutual_pairs 13 -> 12 (-1,
+        # breaking `payment <-> store`), minority_edges 25 -> 24 (-1).
+        # 2026-12-02 (Batch 2A/2B layering decoupling): 539 -> 549 (+10 strictly
+        # inward Layer-5 leaf edges into kernel/proxy/observability), ordered_pairs
+        # 130 -> 128 (-2), mutual_pairs 12 -> 10 (-2, breaking desktop <-> mailbox
+        # and desktop <-> phone), minority_edges 24 -> 22 (-2), delayed_cross_dir_edges
+        # 310 -> 303 (-7). Cut geo->phone, mailbox/phone/providers->desktop,
+        # config/store->payment (via kernel.payment_contract), proxy->accounts (via
+        # kernel.account_terminal & proxy.routing affinity), proxy->mailbox/payment,
+        # and unified redact_proxy_url/normalize_proxy_url callers onto proxy.entry.
+        # 2026-12-02 (Wave-19 Rust PyO3 migrations): 549 -> 551 (+2 strictly inward
+        # -> kernel.native_loader edges for proxy/health.py and
+        # providers/outlook_imap_client.py; ordered_pairs=128, mutual_pairs=10,
+        # minority_edges=22, delayed_cross_dir_edges=303 unchanged).
+        # 2026-12-02 (Retire payment/{method_config,promotion_states} compat shells):
+        # 551 -> 552 (+1 strictly inward Layer 4 -> Layer 5 leaf edge
+        # `paypal/proxy -> kernel.payment_contract`, eliminating delayed
+        # `paypal/proxy -> payment.method_config`; delayed_cross_dir_edges 303 -> 302).
+        # 2026-12-02 (Transitive load_native_module cleanup, 3 mutual-pair breaks,
+        # and CURRENCY_MAP single-source unification):
+        # 552 -> 579 (+27 net: +31 strictly inward -> kernel leaf edges replacing
+        # 27 transitive/attribute load_native_module piggybacks and 4 kernel downshifts,
+        # offset by -4 removed lateral/back edges: `sms_tool -> payment`, `desktop ->
+        # registration`, `transport -> proxy`, and `sentinel -> transport`);
+        # ordered_pairs 128 -> 126 (-2), mutual_pairs 10 -> 7 (-3, breaking
+        # `sms_tool <-> payment`, `proxy <-> transport`, `desktop <-> registration`),
+        # minority_edges 22 -> 19 (-3), delayed_cross_dir_edges=302 unchanged.
+        "total_module_edges": 579,
+        "ordered_pairs": 126,
+        "mutual_pairs": 7,
+        "minority_edges": 19,
         # 2026-10-21: 188 -> 190 when the provider ports seam (providers/ports.py)
         # took over the mailbox_pool_writer and desktop_ipc imports as delayed
         # ones. Before that, 190 -> 188 when store/connection.py stopped
@@ -671,7 +701,24 @@ def test_summary_facts_are_pinned():
         # proxy_key's strip_session_id call into same-package proxy/stage_health.py,
         # and replacing commands/payment.py's function-local safe_print imports with
         # module-scope observability.operator_output.emit.
-        "delayed_cross_dir_edges": 310,
+        # 2026-12-02 (Batch 2A/2B layering decoupling): 310 -> 303 (-7) after
+        # hoisting config/schema.py's payment imports and store/normalize.py's
+        # normalize_payment_method to kernel.payment_contract, proxy/edge_probe.py's
+        # deactivation check to kernel.account_terminal, geo/resolver.py to
+        # proxy.entry, and removing proxy/routing->accounts and
+        # proxy/registry->{mailbox,payment} delayed inversions.
+        # 2026-12-02 (Retire payment/method_config shell): 303 -> 302 (-1) after
+        # hoisting paypal/proxy.py's method_payment_config import to module-scope
+        # kernel.payment_contract.
+        # 2026-12-03 (credential rotation): 302 -> 305 (+3, reviewed increase).
+        # `cfworker_admin_token`, `cpa_mode.api_token` and `sub2api.password` were
+        # one reused string, so rotating one meant three services had to be ready
+        # at once. Each slot now resolves through `kernel.env_loader.secret_or_env`
+        # from its own variable. The imports are function-local on purpose: a
+        # module-scope `..kernel` import would grow the frozen
+        # `importers -> sms_tool/kernel` and `providers -> sms_tool/kernel` pairs,
+        # which is the remedy this ratchet's own failure text names.
+        "delayed_cross_dir_edges": 305,
         # Imports under `if TYPE_CHECKING:` never run, so they are not runtime
         # edges. 1 here since 2026-10-23: `payment/link_manager.py` declares its
         # `pay_link` re-exports type-only (the module is not a package, so the

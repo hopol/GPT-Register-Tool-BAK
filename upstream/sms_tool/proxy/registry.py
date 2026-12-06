@@ -50,8 +50,15 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .entry import parse_proxy, proxy_to_url
-from .routing import canonical_lane_pool, canonical_payment_pools, parse_lane_proxy_pool, proxy_pool_for
+from .entry import proxy_endpoints_batch
+from .routing import (
+    canonical_lane_pool,
+    canonical_payment_pools,
+    legacy_mailbox_proxy_candidates,
+    parse_lane_proxy_pool,
+    payment_stage_proxy_pools,
+    proxy_pool_for,
+)
 
 __all__ = [
     "LANES",
@@ -91,16 +98,8 @@ _REGISTRATION_LANES = ("protocol_registration", "browser_registration")
 
 def endpoints_of(pool: Sequence[Any]) -> list[str]:
     """Distinct ``host:port`` endpoints of a pool, sorted, credential-free."""
-    endpoints: set[str] = set()
-    for item in pool or ():
-        entry = parse_proxy(str(item or "").strip())
-        if entry and entry.host and entry.port:
-            endpoints.add(f"{entry.host.lower()}:{entry.port}")
-        elif str(item or "").strip():
-            # Not a parseable proxy (e.g. a bare local listener): keep the raw
-            # host:port so the census never silently drops an entry.
-            endpoints.add(str(item).strip())
-    return sorted(endpoints)
+    endpoints, _ = proxy_endpoints_batch(pool or ())
+    return endpoints
 
 
 def _credentials(pool: Sequence[Any]) -> set[str]:
@@ -110,12 +109,8 @@ def _credentials(pool: Sequence[Any]) -> set[str]:
     sessions on one endpoint are different exits, so this compares full
     credentials rather than bare ``host:port`` endpoints.
     """
-    out: set[str] = set()
-    for item in pool or ():
-        entry = parse_proxy(str(item or "").strip())
-        if entry and entry.host and entry.port:
-            out.add(proxy_to_url(entry))
-    return out
+    _, creds = proxy_endpoints_batch(pool or ())
+    return set(creds)
 
 
 def acknowledged_lane_overlaps(config: Mapping[str, Any] | None) -> frozenset[str]:
@@ -201,16 +196,7 @@ def resolve_mailbox(config: Mapping[str, Any] | None, *, operation_proxy: str | 
         if operation and operation not in values:
             values.append(operation)
         return values
-    # Legacy path validates the whole config (``mailbox._config_data``); a
-    # census must not fail on a partial config, so a resolution error degrades
-    # to an empty pool rather than raising.  Live polling still uses mailbox's
-    # own resolver, not this facade.
-    try:
-        from ..mailbox.router import mailbox_proxy_candidates  # lazy: pulls provider adapters
-
-        return parse_lane_proxy_pool(mailbox_proxy_candidates(operation_proxy, config))
-    except Exception:
-        return []
+    return parse_lane_proxy_pool(legacy_mailbox_proxy_candidates(config, operation_proxy=operation_proxy))
 
 
 def resolve_payment_qualification(config: Mapping[str, Any] | None) -> list[str]:
@@ -293,10 +279,8 @@ def resolve_payment(config: Mapping[str, Any] | None, *, method: str = "paypal")
         regions_source = "proxy.lanes.payment"
 
     stages: dict[str, list[str]] = {}
-    from ..payment.routing import payment_proxy_pools  # lazy: pulls the payment catalog
-
     try:
-        stages = {str(name): pool for name, pool in payment_proxy_pools(cfg, method).items() if pool}
+        stages = {str(name): pool for name, pool in payment_stage_proxy_pools(cfg, method).items() if pool}
     except Exception:
         # A method may be unknown/disabled; the census must not fail on that.
         stages = {}

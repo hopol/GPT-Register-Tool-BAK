@@ -37,7 +37,6 @@ Two traps worth knowing before editing:
 import argparse
 import logging
 import os
-import re
 from collections.abc import Mapping
 
 from curl_cffi import requests as curl_requests
@@ -47,12 +46,17 @@ from ..kernel.paths import resolve_config_file
 from ..providers import outlook_imap_client
 from ..providers import mailbox_gmail
 from .mail_otp import (
+    _requires_openai_sender_filter,
     candidate_is_newer as candidate_is_newer,
     email_otp_candidate as _email_otp_candidate,
     extract_otp_from_text,
     message_id as _message_id,
     message_received_ts as _message_received_ts,
+    pick_latest_otp_candidate,
 )
+
+_ORIG_EMAIL_OTP_CANDIDATE = _email_otp_candidate
+_ORIG_MESSAGE_ID = _message_id
 
 _extract_otp_from_text = extract_otp_from_text
 from ..providers import mailbox_cfworker
@@ -334,7 +338,7 @@ def mailbox_proxy_candidates(proxy=None, runtime_config: ConfigInput = None):
     values = []
     # Optional canonical lane (``proxy.lanes.mailbox``) is authoritative when
     # present; absent, the legacy mailbox keys below are used unchanged.
-    from ..proxy.routing import canonical_lane_pool
+    from ..proxy.routing import canonical_lane_pool, legacy_mailbox_proxy_candidates
 
     canonical = canonical_lane_pool(config, "mailbox")
     if canonical:
@@ -347,31 +351,7 @@ def mailbox_proxy_candidates(proxy=None, runtime_config: ConfigInput = None):
             if operation and operation not in values:
                 values.append(operation)
         return values
-    _raw_remail_cfg: object = email_cfg.get("remail")
-    remail_cfg: Mapping = _raw_remail_cfg if isinstance(_raw_remail_cfg, Mapping) else {}
-    configured_pool = (
-        config.get("mailbox_proxy_pool") or email_cfg.get("mailbox_proxy_pool") or remail_cfg.get("proxy_pool")
-    )
-    raw_values = (
-        configured_pool
-        if isinstance(configured_pool, (list, tuple))
-        else re.split(r"[\r\n,;]+", str(configured_pool or ""))
-    )
-    items = raw_values if isinstance(raw_values, (list, tuple)) else [raw_values]
-    for item in items:
-        normalized = _normalize_mailbox_proxy(item)
-        if normalized and normalized not in values:
-            values.append(normalized)
-    primary = _configured_mailbox_proxy(runtime_config)
-    if primary and primary not in values:
-        values.insert(0, primary)
-    fallback_enabled = email_cfg.get("mailbox_proxy_fallback_to_operation_proxy", True)
-    if isinstance(fallback_enabled, str):
-        fallback_enabled = fallback_enabled.strip().lower() not in {"0", "false", "no", "off"}
-    if fallback_enabled:
-        operation = _normalize_mailbox_proxy(proxy)
-        if operation and operation not in values:
-            values.append(operation)
+    values = legacy_mailbox_proxy_candidates(config, operation_proxy=proxy)
     return values or [_normalize_mailbox_proxy(proxy)]
 
 
@@ -761,6 +741,16 @@ def latest_email_otp_candidate(mailbox, keyword="", issued_after_unix=0, proxy=N
         seen_message_ids.add(seen_message_id)
     seen_message_received_ts = _coerce_int(getattr(mailbox, "seen_message_received_ts", 0))
     messages = override_messages if override_messages is not None else fetch_mailbox_messages(mailbox, proxy=proxy)
+    if _email_otp_candidate is _ORIG_EMAIL_OTP_CANDIDATE and _message_id is _ORIG_MESSAGE_ID:
+        return pick_latest_otp_candidate(
+            messages,
+            mailbox_email=str(getattr(mailbox, "email", "") or ""),
+            requires_sender_filter=_requires_openai_sender_filter(mailbox),
+            keyword=keyword,
+            issued_after_unix=_coerce_int(issued_after_unix),
+            seen_message_ids=seen_message_ids,
+            seen_message_received_ts=seen_message_received_ts,
+        )
     for msg in messages:
         if _message_id(msg) in seen_message_ids:
             continue
@@ -835,7 +825,7 @@ def poll_email_otp(
     cfg = mailbox_email_config(runtime_config)
     provider = str(getattr(mailbox, "provider", "") or "")
     if timeout is None:
-        timeout = 120 if provider.strip().lower() == "remail" else 300
+        timeout = 60 if provider.strip().lower() == "remail" else 300
 
     issued_after_unix = provider_otp_issued_after(mailbox, issued_after_unix, runtime_config)
     proxy_candidates = mailbox_proxy_candidates(proxy, runtime_config)

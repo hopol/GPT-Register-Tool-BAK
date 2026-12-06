@@ -14,6 +14,7 @@ from ..storage import (
     get_account_records,
     get_registration_checkpoints,
     list_account_records,
+    prune_stale_registration_checkpoints,
     record_environment_observations,
     release_environment_lease,
 )
@@ -43,12 +44,12 @@ from .batch_helpers import (
     check_node_runner_readiness as check_node_runner_readiness,
     classify_error,
     ensure_batch_sentinel_readiness as _ensure_batch_sentinel_readiness_impl,
-    load_native_module,
     safe_print,
     sanitize_text,
 )
+from ..kernel.native_loader import load_native_module
 from .preflight import touch_preflight_cache
-from .result import safe_proxy_audit
+from .result import record_mailbox_purchase_for_reclaim, safe_proxy_audit
 from .retry_guard import RegistrationRetryGuard, mailbox_registration_status
 
 
@@ -119,10 +120,11 @@ def select_registration_proxy_pool(proxy_pool, fallback=None):
             generated_pool = RegistrationProxyPool(outcome)
             generated_pool.dynamic_generation = generation_status
             return generated_pool
-        safe_print(
-            "[!] Dynamic proxy generation produced no eligible exit "
-            f"({generation_status.get('reason') or 'no_eligible_exit'}); using the static pool"
-        )
+        if generation_status.get("reason") != "disabled":
+            safe_print(
+                "[!] Dynamic proxy generation produced no eligible exit "
+                f"({generation_status.get('reason') or 'no_eligible_exit'}); using the static pool"
+            )
     except Exception as exc:
         generation_status = {"used": False, "count": 0, "reason": f"error:{type(exc).__name__}"}
         safe_print(f"[!] Dynamic proxy generation unavailable ({type(exc).__name__}); using the static pool")
@@ -615,6 +617,13 @@ def _execute_one_batch_account(
         return i, _cancelled_batch_result()
     if breaker.tripped:
         _parked_mailbox = mailboxes[i] if mailboxes else None
+        if _parked_mailbox is not None:
+            record_mailbox_purchase_for_reclaim(
+                _parked_mailbox,
+                failure_class="environment",
+                error="batch_circuit_breaker_open",
+                config=CFG,
+            )
         return i, {
             "success": False,
             "email": str(getattr(_parked_mailbox, "email", "") or "").strip(),
@@ -692,6 +701,38 @@ def _cfg_dict(key: str) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def _reclaim_unsubmitted_parked_mailboxes(
+    breaker: BatchCircuitBreaker, mailboxes: Any, results: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Keep paid mailboxes that were never submitted after a circuit-breaker trip."""
+    if not (breaker.tripped and mailboxes):
+        return results
+    seen_emails = {
+        str(item.get("email") or "").strip().lower()
+        for item in results
+        if isinstance(item, dict) and str(item.get("email") or "").strip()
+    }
+    for parked in mailboxes:
+        parked_email = str(getattr(parked, "email", "") or "").strip().lower()
+        if parked_email and parked_email not in seen_emails:
+            record_mailbox_purchase_for_reclaim(
+                parked,
+                failure_class="environment",
+                error="batch_circuit_breaker_open",
+                config=CFG,
+            )
+    return results
+
+
+def _prune_stale_checkpoints_best_effort() -> None:
+    try:
+        pruned = prune_stale_registration_checkpoints()
+        if pruned:
+            _LOGGER.debug("Pruned %d stale registration checkpoint(s)", pruned)
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        _LOGGER.debug("stale checkpoint prune skipped: %s", exc)
+
+
 def run_batch_impl(
     count=1,
     proxy=None,
@@ -732,6 +773,7 @@ def run_batch_impl(
             "Add fresh mailboxes, or set registration.skip_registered_mailboxes=false to attempt them anyway."
         )
         return []
+    _prune_stale_checkpoints_best_effort()
     batch_id = str(batch_id or "").strip() or uuid.uuid4().hex
     proxy_pool, proxy, preflight_actual_countries, pool_indices, emit_event = _prepare_batch_proxy_pool_and_start_event(
         proxy_pool, proxy, batch_id=batch_id, count=count
@@ -831,8 +873,7 @@ def run_batch_impl(
             current_success = success_count
         if reached_now:
             safe_print(
-                f"[*] Target reached ({current_success}/{target_goal} registered); "
-                "stopping before consuming remaining mailboxes."
+                f"[*] Target reached ({current_success}/{target_goal} registered); stopping remaining mailboxes."
             )
         _emit_account_completion_events(
             emit_event,
@@ -848,7 +889,7 @@ def run_batch_impl(
         with progress_lock:
             return success_count
 
-    return _dispatch_batch_execution(
+    results = _dispatch_batch_execution(
         count=count,
         workers=workers,
         registration_driver=registration_driver,
@@ -865,3 +906,4 @@ def run_batch_impl(
         batch_id=batch_id,
         config=CFG,
     )
+    return _reclaim_unsubmitted_parked_mailboxes(breaker, mailboxes, results)

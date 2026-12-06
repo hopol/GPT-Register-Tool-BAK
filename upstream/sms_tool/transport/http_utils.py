@@ -26,14 +26,13 @@ from .auth_headers import auth_impersonate
 from .http_client import request_with_retry
 from ..observability.operator_output import emit
 from . import endpoints
-from ..kernel.native_loader import load_native_module
+from ..kernel.native_loader import NATIVE_SCALAR_TYPES as _NATIVE_SCALAR_TYPES, load_native_module
 
 _LOGGER = logging.getLogger(__name__)
 
 _NATIVE_HTTP_UTILS = load_native_module("sms-kernel-rs", "sms_kernel_rs.http_utils", "RUST_ANYTHING_UNIT_HTTP_UTILS")
 _NATIVE_IS_ALLOWED_CALLBACK_URL = getattr(_NATIVE_HTTP_UTILS, "_is_allowed_callback_url", None)
 _NATIVE_MINIMAL_CHATGPT_COOKIE_HEADER = getattr(_NATIVE_HTTP_UTILS, "_minimal_chatgpt_cookie_header", None)
-_NATIVE_SCALAR_TYPES = (str, type(None), bool, int, float)
 _SESSION_ID_RE = re.compile(r"\bus_[A-Za-z0-9]{16,}\b")
 _WORKSPACE_FIELD_RE = re.compile(r'"(?:workspace_id|workspaceId)"\s*:\s*"([^"\s]+)"')
 _WORKSPACES_FIRST_RE = re.compile(r'"workspaces"\s*:\s*\[\s*\{\s*"id"\s*:\s*"([^"\s]+)"')
@@ -322,7 +321,77 @@ def _resolve_auth_callback_stops(
     return current_resp
 
 
-def follow_continue_url(session, url, base_headers, referer="", label="continue"):
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _redirect_location(response) -> str:
+    headers = getattr(response, "headers", None)
+    if not headers or not hasattr(headers, "items"):
+        return ""
+    for key, value in headers.items():
+        if str(key).strip().lower() == "location":
+            return str(value or "").strip()
+    return ""
+
+
+def _is_chat_homepage_url(url: str, chat_base: str) -> bool:
+    chat_host = (urlparse(chat_base).hostname or "").lower()
+    parsed = urlparse(url)
+    return bool(chat_host) and (parsed.hostname or "").lower() == chat_host and parsed.path in ("", "/")
+
+
+def _follow_continue_until_chat_session(
+    session,
+    full_url: str,
+    headers: dict,
+    *,
+    chat_base: str,
+    label: str,
+    max_redirects: int = 10,
+):
+    """Step callback redirects manually so we skip downloading the heavy chatgpt.com homepage HTML
+    once ``/api/auth/callback/openai`` has already issued ``__Secure-next-auth.session-token``.
+    """
+    current_url = full_url
+    hop_headers = dict(headers)
+    response = None
+    for _ in range(max_redirects):
+        response = request_with_retry(
+            session,
+            "get",
+            current_url,
+            label=label,
+            headers=hop_headers,
+            impersonate=auth_impersonate(),
+            allow_redirects=False,
+        )
+        if getattr(response, "status_code", 0) not in _REDIRECT_STATUSES:
+            emit(_LOGGER, "  %s: %s %s", label, response.status_code, response.url)
+            return response
+        location = _redirect_location(response)
+        if not location:
+            emit(_LOGGER, "  %s: %s %s", label, response.status_code, response.url)
+            return response
+        next_url = urljoin(current_url, location)
+        if _is_chat_homepage_url(next_url, chat_base) and cookie_presence(session).get("nextauth_session"):
+            emit(_LOGGER, "  %s: %s %s (session ready, skipped homepage)", label, response.status_code, next_url)
+            return response
+        hop_headers = {**headers, "Referer": current_url}
+        current_url = next_url
+    if response is not None:
+        emit(_LOGGER, "  %s: %s %s", label, response.status_code, response.url)
+    return response
+
+
+def follow_continue_url(
+    session,
+    url,
+    base_headers,
+    referer="",
+    label="continue",
+    *,
+    stop_on_chat_session: bool = False,
+):
     """GET a continue URL (resolved against auth_base) with impersonation."""
     if not url:
         return None
@@ -333,19 +402,28 @@ def follow_continue_url(session, url, base_headers, referer="", label="continue"
     headers = {**base_headers, "Accept": "text/html,application/xhtml+xml"}
     if referer:
         headers["Referer"] = referer
-    response = request_with_retry(
-        session,
-        "get",
-        full_url,
-        label=label,
-        headers=headers,
-        impersonate=auth_impersonate(),
-    )
-    # ``emit``, not ``print``: this line is a registered A/B mechanism marker
-    # (P1-6 ``About you page prime``), and a bare ``print`` only reaches the
-    # stdout mirror (``backend_stdout.jsonl``) while the runbook's ``collect``
-    # reads ``sms_tool.log``.  ``emit`` feeds both channels from one call.
-    emit(_LOGGER, "  %s: %s %s", label, response.status_code, response.url)
+    if stop_on_chat_session:
+        response = _follow_continue_until_chat_session(
+            session,
+            full_url,
+            headers,
+            chat_base=chat_base,
+            label=label,
+        )
+    else:
+        response = request_with_retry(
+            session,
+            "get",
+            full_url,
+            label=label,
+            headers=headers,
+            impersonate=auth_impersonate(),
+        )
+        # ``emit``, not ``print``: this line is a registered A/B mechanism marker
+        # (P1-6 ``About you page prime``), and a bare ``print`` only reaches the
+        # stdout mirror (``backend_stdout.jsonl``) while the runbook's ``collect``
+        # reads ``sms_tool.log``.  ``emit`` feeds both channels from one call.
+        emit(_LOGGER, "  %s: %s %s", label, response.status_code, response.url)
     return _resolve_auth_callback_stops(
         session,
         response,
@@ -356,6 +434,7 @@ def follow_continue_url(session, url, base_headers, referer="", label="continue"
     )
 
 
+setattr(follow_continue_url, "_supports_stop_on_chat_session", True)
 _follow_continue_url = follow_continue_url
 
 
@@ -491,13 +570,16 @@ def _validate_email_otp(
         )
         body = _json_or_raw(r)
         if r.status_code == 200:
-            print(f"  Email OTP validate: {endpoint} {r.status_code}")
+            emit(_LOGGER, "  Email OTP validate: %s %s", endpoint, r.status_code)
             return True, body
         if r.status_code not in (404, 405):
             last_error = {"endpoint": endpoint, "status": r.status_code, "body": body}
-            print(
-                f"  Email OTP validate failed: {endpoint} {r.status_code} "
-                f"{json.dumps(body, ensure_ascii=False, default=str)[:200]}"
+            emit(
+                _LOGGER,
+                "  Email OTP validate failed: %s %s %s",
+                endpoint,
+                r.status_code,
+                json.dumps(body, ensure_ascii=False, default=str)[:200],
             )
             break
         last_error = {"endpoint": endpoint, "status": r.status_code, "body": body}

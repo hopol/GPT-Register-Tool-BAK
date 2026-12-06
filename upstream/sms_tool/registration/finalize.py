@@ -181,19 +181,26 @@ def enroll_totp(workflow: RegistrationWorkflow) -> None:
     try:
         from ..accounts.account_2fa import setup_totp_2fa
 
-        s.twofa_result = setup_totp_2fa(
-            session=s.session,
-            email=s.username,
-            access_token=s.access_token,
-            did=s.device_id,
-            base_headers=s.base_headers,
-            poll_otp_fn=poll_reauth_otp,
-            excluded_otps={s.email_code} if s.email_code else set(),
-            reauth_login_fn=reauth_existing_account,
-        )
+        setup_kwargs: dict[str, Any] = {
+            "session": s.session,
+            "email": s.username,
+            "access_token": s.access_token,
+            "did": s.device_id,
+            "base_headers": s.base_headers,
+            "poll_otp_fn": poll_reauth_otp,
+            "excluded_otps": {s.email_code} if s.email_code else set(),
+            "reauth_login_fn": reauth_existing_account,
+        }
+        if not s.existing_account:
+            setup_kwargs["skip_mfa_info_probes"] = True
+        s.twofa_result = setup_totp_2fa(**setup_kwargs)
         if s.twofa_result.get("ok"):
             s.totp_secret = s.twofa_result.get("totp_secret", "")
             s.access_token = s.twofa_result.get("access_token") or s.access_token
+            if s.totp_secret:
+                persist_fn = getattr(workflow, "_persist_checkpoint", None)
+                if callable(persist_fn):
+                    persist_fn("at_probe_complete")
             _emit(_LOGGER, "  [2FA] TOTP enrolled")
         else:
             _emit(
@@ -209,10 +216,30 @@ def enroll_totp(workflow: RegistrationWorkflow) -> None:
         _emit(_LOGGER, "  [2FA] Setup failed: %s", describe_exception(exc))
 
 
+def _sentinel_version() -> str:
+    from ..sentinel.bundle import sentinel_version
+
+    return sentinel_version()
+
+
+def populate_failure_audit_fields(workflow: RegistrationWorkflow, result: dict[str, Any]) -> None:
+    """Fill fingerprint, country, and Sentinel version on early-abort results for audit slicing."""
+    if not str(result.get("auth_fingerprint_profile") or "").strip():
+        fp = current_auth_fingerprint()
+        if isinstance(fp, dict) and fp.get("impersonate"):
+            result["auth_fingerprint_profile"] = str(fp["impersonate"])
+    if not str(result.get("registration_country") or "").strip():
+        proxy = workflow.runtime.proxy or getattr(workflow, "input_proxy", "")
+        country = _proxy_entry.infer_proxy_country(proxy) if proxy else ""
+        if country:
+            result["registration_country"] = country
+    if not str(result.get("sentinel_version") or "").strip():
+        result["sentinel_version"] = _sentinel_version()
+
+
 def finalize(workflow: RegistrationWorkflow) -> dict[str, Any]:
     r = workflow.r
     s = workflow.runtime
-    from ..sentinel.bundle import sentinel_version
 
     fingerprint = current_auth_fingerprint()
     token_telemetry = _token_telemetry.access_token_telemetry(s.access_token)
@@ -276,6 +303,7 @@ def finalize(workflow: RegistrationWorkflow) -> dict[str, Any]:
         fingerprint_geo_audit=workflow._fingerprint_geo_metadata(),
         device_identity=getattr(workflow, "device_identity", {}),
         extra={
+            "registration_driver": "protocol",
             "oauth_refresh_token": s.oauth_refresh_token,
             "refresh_token_status": "oauth_present" if s.oauth_refresh_token else "no_rt",
             "quota": {
@@ -288,7 +316,7 @@ def finalize(workflow: RegistrationWorkflow) -> dict[str, Any]:
             "totp_enrolled": bool(s.totp_secret) or bool(s.twofa_result.get("already_enrolled")),
             "twofa_enrolled_at": int(time.time()) if (s.totp_secret or s.twofa_result.get("already_enrolled")) else 0,
             "access_token_telemetry": token_telemetry,
-            "sentinel_version": sentinel_version(),
+            "sentinel_version": _sentinel_version(),
             "auth_session_logging_id": s.session_logging_id,
             "timing": r._timing_summary(),
             # 方案 B（2026-09-16）：把「已创建但无 session 且无密码」的账号从普通

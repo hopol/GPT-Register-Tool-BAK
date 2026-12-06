@@ -487,7 +487,7 @@
       "name": "data-saver-rs",
       "module": "sms_registration_rs.data_saver",
       "unit": "sms_tool/registration_drivers/data_saver.py",
-      "cases": 43,
+      "cases": 47,
       "speedup": "2.3×",
       "exports": [
         {
@@ -515,6 +515,80 @@
             }
           ],
           "returns": "boolean",
+          "is_async": false,
+          "is_generator": false,
+          "type_params": [],
+          "uses_instanceof": false
+        },
+        {
+          "name": "should_abort_request",
+          "file": "sms_tool/registration_drivers/data_saver.py",
+          "line": 264,
+          "params": [
+            {
+              "name": "url",
+              "ts_type": "string",
+              "optional": false,
+              "rest": false
+            },
+            {
+              "name": "resource_type",
+              "ts_type": "string",
+              "optional": false,
+              "rest": false
+            },
+            {
+              "name": "config",
+              "ts_type": "unknown",
+              "optional": false,
+              "rest": false
+            }
+          ],
+          "returns": "unknown",
+          "is_async": false,
+          "is_generator": false,
+          "type_params": [],
+          "uses_instanceof": false
+        },
+        {
+          "name": "classify_request",
+          "file": "sms_tool/registration_drivers/data_saver.py",
+          "line": 295,
+          "params": [
+            {
+              "name": "url",
+              "ts_type": "string",
+              "optional": false,
+              "rest": false
+            },
+            {
+              "name": "resource_type",
+              "ts_type": "string",
+              "optional": false,
+              "rest": false
+            },
+            {
+              "name": "config",
+              "ts_type": "unknown",
+              "optional": false,
+              "rest": false
+            },
+            {
+              "name": "method",
+              "ts_type": "string",
+              "optional": true,
+              "rest": false,
+              "default": "\"GET\""
+            },
+            {
+              "name": "cache_enabled",
+              "ts_type": "boolean",
+              "optional": true,
+              "rest": false,
+              "default": "true"
+            }
+          ],
+          "returns": "unknown",
           "is_async": false,
           "is_generator": false,
           "type_params": [],
@@ -767,6 +841,63 @@
             }
           ],
           "returns": "string",
+          "is_async": false,
+          "is_generator": false,
+          "type_params": [],
+          "uses_instanceof": false
+        }
+      ]
+    },
+    {
+      "name": "registration-funnel-rs",
+      "module": "sms_registration_rs.registration_funnel",
+      "unit": "sms_tool/registration/funnel.py",
+      "cases": 6,
+      "speedup": "3.2×",
+      "exports": [
+        {
+          "name": "summarize_registration_funnel",
+          "file": "sms_tool/registration/funnel.py",
+          "line": 136,
+          "params": [
+            {
+              "name": "results",
+              "ts_type": "unknown[]",
+              "optional": false,
+              "rest": false
+            },
+            {
+              "name": "attempted",
+              "ts_type": "number",
+              "optional": false,
+              "rest": false
+            },
+            {
+              "name": "promotion",
+              "ts_type": "unknown",
+              "optional": true,
+              "rest": false
+            }
+          ],
+          "returns": "Record<string, unknown>",
+          "is_async": false,
+          "is_generator": false,
+          "type_params": [],
+          "uses_instanceof": false
+        },
+        {
+          "name": "combine_registration_funnels",
+          "file": "sms_tool/registration/funnel.py",
+          "line": 210,
+          "params": [
+            {
+              "name": "funnels",
+              "ts_type": "unknown[]",
+              "optional": false,
+              "rest": false
+            }
+          ],
+          "returns": "Record<string, unknown>",
           "is_async": false,
           "is_generator": false,
           "type_params": [],

@@ -29,7 +29,7 @@ Directory layout (since 2026-09-06):
 - [Boundary Rules](rules/) - one file per numbered rule (`rule-NN-*.md`): the
   forbidden dependency, the check that proves it, and its source section. The
   numbering is referenced from tests and scripts, so it is append-only.
-- [Boundary Specs](specs/) - one file per boundary (`spec-NN-*.md`), with
+- [Boundary Specs](specs/README.md) - one file per boundary (`spec-NN-*.md`), with
   frontmatter that resolves to the rule it implements and the ADR that shaped
   it. `scripts/spec_validate.py` fails on a dangling reference or a cycle.
 - [Project Context](CONTEXT.md) - 领域术语与模块归属规则。
@@ -52,7 +52,7 @@ Directory layout (since 2026-09-06):
   `python -m sms_tool --doctor`）。每条清单按顺序可执行，并指向负责该行为的
   `file.py:line`。排错时**先读这个**，再去读契约文档。
 - [Rust Acceleration](current/rust-acceleration.md) - `native/sentinel_vm/` 进程内
-  Rust Sentinel FFI（零 Node.js 依赖）与 5 个领域 PyO3 扩展（79 个热点单元）的覆盖范围、实测加速比与开关约定。
+  Rust Sentinel FFI（零 Node.js 依赖）与 5 个领域 PyO3 扩展（84 个热点单元）的覆盖范围、实测加速比与开关约定。
 - [Type Checking](current/typing.md) - pyright 逐文件 ratchet：为什么是 ratchet、
   如何安装与运行、修一条类型错误的首选写法。
 - [C# Gates](current/dotnet-gates.md) - C# 构建告警门禁：零基线、为什么解析控制台
@@ -64,6 +64,7 @@ Directory layout (since 2026-09-06):
 
 ## Release notes（docs/releases/，一个发布标签一份，不回写）
 
+- [v2026.12.02 发布说明](releases/release-v2026.12.02.md) - 收口 5 个领域 PyO3 扩展（82 单元 · 160 函数）并新增 Tokio 代理池，落地 WPF 主题引擎与 GPU 侧栏重构，完成协议注册提速/实网修复、协议绑卡 P0 对齐、内核解耦与依赖升级（#33、#34）。
 - [v2026.11.28 发布说明](releases/release-v2026.11.28.md) - 修复 `camoufox 0.5.9` 启动崩溃（#32），新增协议绑卡支付工作流与桌面端窗口，扩展 `rust-anything` PyO3 热点至全仓 62 个 crate · 122 个函数（20,848/20,848 用例一致），并完成五层架构收口与退役残留清理。
 - [v2026.11.25 发布说明](releases/release-v2026.11.25.md) - GPT Team 5 席位试用优惠检测与原生进程内托管提链（`team_trial`，无需外部 CDK）、
   AT 401 重登恢复链路升级（独立 `relogin` 代理泳道、OTP 前换出口、旧号无密码回退与探活闪断重试）、

@@ -166,12 +166,17 @@ def create_account(workflow: RegistrationWorkflow) -> None:
     response = workflow._post_create_account_with_backoff()
     workflow._record_create_account_response(response)
     try:
+        continue_kwargs: dict[str, Any] = {
+            "referer": f"{s.auth_base}/about-you",
+            "label": "Create account continue",
+        }
+        if getattr(r._follow_continue_url, "_supports_stop_on_chat_session", False) is True:
+            continue_kwargs["stop_on_chat_session"] = True
         r._follow_continue_url(
             s.session,
             r._create_account_continue_url(s.create_data),
             s.base_headers,
-            referer=f"{s.auth_base}/about-you",
-            label="Create account continue",
+            **continue_kwargs,
         )
         # Refresh the post-create checkpoint *after* the callback hop lands so
         # the stored cookie jar captures ``__Secure-next-auth.session-token``
@@ -667,11 +672,13 @@ def probe_access_token(workflow: RegistrationWorkflow) -> None:
     if not s.access_token:
         return
     r.think_stage("pre_at_probe")
+    probe_kwargs: dict[str, Any] = {"proxy": s.proxy, "cfg": workflow.config}
+    if s.session is not None:
+        probe_kwargs["session"] = s.session
     s.at_probe = r._probe_registration_access_token(
         s.access_token,
         s.auth_body,
-        proxy=s.proxy,
-        cfg=workflow.config,
+        **probe_kwargs,
     )
     _emit(_LOGGER, "  Access token probe: HTTP %s", s.at_probe.get("status_code") or "unknown")
     workflow._persist_checkpoint(

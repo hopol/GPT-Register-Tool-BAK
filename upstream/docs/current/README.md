@@ -42,16 +42,17 @@ below so existing links do not break:
 - [`configuration.md`](configuration.md) - 配置分片优先级与迁移约定
 - [`telemetry-and-runtime.md`](telemetry-and-runtime.md) - 日志关联、测试隔离与只读清理清单
 - [`runtime-packaging.md`](runtime-packaging.md) - 自包含安装包里的 CPython 固定版本、校验与解释器优先级
-- [`rust-acceleration.md`](rust-acceleration.md) - 原生 Rust Sentinel FFI（零 Node.js 依赖）与 5 个领域 PyO3 扩展（79 个热点单元）的实测收益、回退开关与验证命令
+- [`rust-acceleration.md`](rust-acceleration.md) - 原生 Rust Sentinel FFI（零 Node.js 依赖）与 5 个领域 PyO3 扩展（84 个热点单元）的实测收益、回退开关与验证命令
 - [`typing.md`](typing.md) - pyright 类型门禁（逐文件 ratchet）的安装、运行与修复约定
 - [`dotnet-gates.md`](dotnet-gates.md) - C# 构建告警门禁：为什么是零基线、为什么解析控制台而不是 SARIF、如何退债
 - [`ui-architecture.md`](ui-architecture.md) - WPF 桌面端的层次、资源字典（`Themes/` 的 `Tokens` / `Glyphs` / `Colors.Light|Dark` / `Controls`）、`MainWindow` 分部类、命令→后端路径、外壳能力（主题三态 / 托盘与热键 / 指标条 / 工作区备份）与 UI 门禁
-- `scripts/broad_except_ratchet.py` - 宽泛 `except` 门禁（白名单 + 全局预算 + 逐文件额度），见 [`ui-architecture.md`](ui-architecture.md) 第 6 节末尾
+- `scripts/broad_except_ratchet.py` - 宽泛 `except` 门禁（白名单 + 全局预算 + 逐文件额度），见 [`ui-architecture.md`](ui-architecture.md) 第 9 节末尾
 - [`testing.md`](testing.md) - 测试执行：并行分片（`-n 4 --dist loadfile`）的实测收益、为什么顺序敏感分片仍是独立串行进程
 - [`cli-reference.md`](cli-reference.md) - 由 argparse 生成的完整 CLI 选项表
 - [`performance-budgets.md`](performance-budgets.md) - 入口延迟/RSS 的回归预算、测量口径与排查方法
 - [`randomness.md`](randomness.md) - `random` 与 `secrets` 的人工分类判据与已复核调用点
 - [`account-health.md`](account-health.md) - 测活、恢复、优惠检查的副作用与代理契约
+- [`security-incident-response.md`](security-incident-response.md) - 凭据泄漏应急：先轮换再清理、六条泄漏通道、轮换清单与现行门禁
 - [`mailbox.md`](mailbox.md) - 邮箱 provider 能力、配置注入、轮询和终止错误契约
 - [`remail-api.md`](remail-api.md) - ReMail 开放 API 契约（下单、批量幂等、取件、`fetch` 状态、错误模型）
 - [`one-click-sms.md`](one-click-sms.md) - 一键接码供应商、租号与持久化当前契约

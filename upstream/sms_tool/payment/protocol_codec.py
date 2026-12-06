@@ -3,7 +3,7 @@
 Migrated from TeamGo's pure protocol helpers (``hosted_timing``, ``money``,
 ``billing``, ``countries``, ``tokenize``, ``chatgpt``, ``stripe_protocol``) with
 zero network I/O, zero CAPTCHA solving, and an optional ``rust-anything`` PyO3
-accelerator (``rust/protocol-payment-rs``).
+accelerator (``rust/sms-payment-rs``).
 """
 
 from __future__ import annotations
@@ -20,7 +20,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import quote, unquote
 
-from .qualification_states import load_native_module
+from ..kernel.native_loader import NATIVE_SCALAR_TYPES as _NATIVE_SCALAR_TYPES, load_native_module
+from ..kernel.payment_contract import BILLING_REGIONS as BILLING_REGIONS
 
 _NATIVE_PROTOCOL_PAYMENT = load_native_module(
     "sms-payment-rs", "sms_payment_rs.protocol_payment", "RUST_ANYTHING_UNIT_PROTOCOL_PAYMENT"
@@ -30,7 +31,6 @@ _NATIVE_DECODE_RV_TIMESTAMP_DICT = getattr(_NATIVE_PROTOCOL_PAYMENT, "_decode_rv
 _NATIVE_EXTRACT_RV_BUILD_FIELDS_DICT = getattr(_NATIVE_PROTOCOL_PAYMENT, "_extract_rv_build_fields_dict", None)
 _NATIVE_RV_TIMESTAMP_FROM_SCRIPT = getattr(_NATIVE_PROTOCOL_PAYMENT, "rv_timestamp_from_script", None)
 _NATIVE_QUOTE_FROM_PAYLOAD_STR = getattr(_NATIVE_PROTOCOL_PAYMENT, "_quote_from_payload_str", None)
-_NATIVE_SCALAR_TYPES = (str, type(None), bool, int, float)
 
 
 # ─── Hosted Checkout rv_timestamp codec & JS build-field extractor ────────────
@@ -347,9 +347,10 @@ def _expected_amount_from_object(payload: Mapping[str, Any]) -> int | None:
     if isinstance(total, Mapping):
         nested = total.get("total")
         if isinstance(nested, Mapping):
-            found = _as_minor_int(nested.get("minorUnitsAmount") or nested.get("due"))
-            if found is not None:
-                return found
+            for key in ("minorUnitsAmount", "due"):
+                found = _as_minor_int(nested.get(key))
+                if found is not None:
+                    return found
         for key in ("due", "minorUnitsAmount", "amount", "total"):
             found = _as_minor_int(total.get(key))
             if found is not None:
@@ -361,7 +362,9 @@ def _expected_amount_from_object(payload: Mapping[str, Any]) -> int | None:
         for item in items:
             if not isinstance(item, Mapping):
                 continue
-            found = _as_minor_int(item.get("amount") or item.get("amount_total"))
+            found = _as_minor_int(item.get("amount"))
+            if found is None:
+                found = _as_minor_int(item.get("amount_total"))
             if found is None:
                 continue
             running += found
@@ -388,7 +391,9 @@ def expected_amount_minor(payload: Any) -> int | None:
                     return found
     snapshot = payload.get("snapshot")
     if isinstance(snapshot, dict):
-        found = _as_minor_int(snapshot.get("amount_total") or snapshot.get("due"))
+        snap_total = _as_minor_int(snapshot.get("amount_total"))
+        snap_due = _as_minor_int(snapshot.get("due"))
+        found = snap_total if (snap_total is not None and (snap_total != 0 or snap_due is None)) else snap_due
         if found is not None:
             return found
     for wrapper in (
@@ -585,35 +590,7 @@ def scrub_card_secrets(message: Any, card: Mapping[str, Any] | None = None) -> s
     return text[:400]
 
 
-# ─── 25-region billing catalog (countries + addresses + timezone/locale) ────
-
-BILLING_REGIONS: tuple[tuple[str, str, str, str, str], ...] = (
-    ("US", "美国", "USD", "en-US", "America/New_York"),
-    ("PH", "菲律宾", "PHP", "en-PH", "Asia/Manila"),
-    ("CL", "智利", "CLP", "es-CL", "America/Santiago"),
-    ("EG", "埃及", "EGP", "ar-EG", "Africa/Cairo"),
-    ("JP", "日本", "JPY", "ja-JP", "Asia/Tokyo"),
-    ("GB", "英国", "GBP", "en-GB", "Europe/London"),
-    ("TR", "土耳其", "TRY", "tr-TR", "Europe/Istanbul"),
-    ("BR", "巴西", "BRL", "pt-BR", "America/Sao_Paulo"),
-    ("MX", "墨西哥", "MXN", "es-MX", "America/Mexico_City"),
-    ("IN", "印度", "INR", "en-IN", "Asia/Kolkata"),
-    ("ID", "印尼", "IDR", "id-ID", "Asia/Jakarta"),
-    ("VN", "越南", "VND", "vi-VN", "Asia/Ho_Chi_Minh"),
-    ("TH", "泰国", "THB", "th-TH", "Asia/Bangkok"),
-    ("MY", "马来西亚", "MYR", "en-MY", "Asia/Kuala_Lumpur"),
-    ("SG", "新加坡", "SGD", "en-SG", "Asia/Singapore"),
-    ("KR", "韩国", "KRW", "ko-KR", "Asia/Seoul"),
-    ("AU", "澳大利亚", "AUD", "en-AU", "Australia/Sydney"),
-    ("CA", "加拿大", "CAD", "en-CA", "America/Toronto"),
-    ("DE", "德国", "EUR", "de-DE", "Europe/Berlin"),
-    ("NL", "荷兰", "EUR", "nl-NL", "Europe/Amsterdam"),
-    ("PL", "波兰", "PLN", "pl-PL", "Europe/Warsaw"),
-    ("AR", "阿根廷", "ARS", "es-AR", "America/Argentina/Buenos_Aires"),
-    ("SA", "沙特", "SAR", "ar-SA", "Asia/Riyadh"),
-    ("AE", "阿联酋", "AED", "en-AE", "Asia/Dubai"),
-    ("ZA", "南非", "ZAR", "en-ZA", "Africa/Johannesburg"),
-)
+# ─── 25-region billing catalog (canonical tuple in kernel.payment_contract) ─
 
 _REGION_BY_CODE = {row[0]: row for row in BILLING_REGIONS}
 
@@ -738,6 +715,8 @@ def stripe_billing_details(address: Mapping[str, str]) -> dict[str, Any]:
 
 _CS_ID_RE = re.compile(r"cs_(?:live|test)_[A-Za-z0-9_]+")
 _OAICS_ID_RE = re.compile(r"oaics_[A-Za-z0-9_]+")
+_ELEMENTS_EXPERIMENT_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_STORAGE_STRATEGY_RE = re.compile(r"^[a-z0-9_-]+$")
 _CONFIRM_BLOCKED = frozenset({"blocked", "failed", "rejected", "not_approved", "declined"})
 _FAILURE_KEYS = ("decline_code", "code", "message", "reason", "failure_reason", "failure_code", "type")
 
@@ -992,29 +971,45 @@ def classify_stripe_outcome(confirm: Any, poll: Any = None) -> dict[str, Any]:
 
     confirm_dict = confirm if isinstance(confirm, dict) else {}
     poll_dict = poll if isinstance(poll, dict) else {}
-    scan(confirm_dict.get("body") if "body" in confirm_dict else confirm_dict)
+    confirm_body = confirm_dict.get("body") if "body" in confirm_dict else confirm_dict
+    body_dict = confirm_body if isinstance(confirm_body, dict) else {}
+    scan(body_dict)
     scan(poll_dict)
 
     status = out["intent_status"].lower()
     raw_http = confirm_dict.get("status")
     confirm_http = raw_http if isinstance(raw_http, int) and not isinstance(raw_http, bool) else 0
     poll_state = str(poll_dict.get("state") or poll_dict.get("payment_object_status") or "").lower()
+    payment_status = str(poll_dict.get("payment_status") or body_dict.get("payment_status") or "").lower()
     err_code = out["code"].lower()
+    has_error = bool(out["decline_code"] or out["code"])
     gateway_unknown = not out["decline_code"] and (
         confirm_http in _GATEWAY_UNKNOWN_HTTP or err_code.startswith("stripe_http_5") or err_code == "stripe_http_408"
     )
-    if status in {"succeeded", "requires_capture"} or poll_state == "succeeded":
+    if (
+        status in {"succeeded", "requires_capture"}
+        or poll_state == "succeeded"
+        or (
+            not has_error
+            and confirm_http < 400
+            and (status in {"complete", "completed"} or payment_status in {"paid", "no_payment_required"})
+        )
+    ):
         out["state"] = "paid"
     elif err_code in _UNKNOWN_CONFIRM_CODES or gateway_unknown:
         out["state"] = "unknown"
+    elif "captcha" in out["message"].lower():
+        out["state"] = "challenge_required"
+    elif out["decline_code"]:
+        out["state"] = "card_declined"
     elif (
         err_code == "checkout_confirm_error"
         or confirm_http in {400, 429}
         or err_code in {"stripe_http_400", "stripe_http_429"}
     ):
         out["state"] = "confirm_error"
-    elif out["decline_code"] or out["code"]:
-        out["state"] = "challenge_required" if "captcha" in out["message"].lower() else "card_declined"
+    elif out["code"]:
+        out["state"] = "card_declined"
     elif status == "requires_action":
         out["state"] = "challenge_required"
     elif poll_state in {"failed", "canceled", "expired"}:
@@ -1022,6 +1017,98 @@ def classify_stripe_outcome(confirm: Any, poll: Any = None) -> dict[str, Any]:
     elif status in {"processing", "pending"} or poll_state == "processing":
         out["state"] = "pending"
     return out
+
+
+def _string_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [part for part in value.split() if part]
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for item in value:
+            text = str(item or "").strip()
+            if text:
+                out.append(text)
+        return out
+    return []
+
+
+def project_elements_context(payload: Any) -> dict[str, Any]:
+    """Project a Stripe ``/v1/elements/sessions`` JSON response into a sanitized context.
+
+    Pure and total: never raises on partial payloads and never exposes raw
+    ``passive_captcha.rqdata`` (only its boolean presence).
+    """
+    data = payload if isinstance(payload, Mapping) else {}
+    session_id = str(data.get("session_id") or "").strip()
+    config_id = str(data.get("config_id") or "").strip()
+    raw_customer = data.get("customer")
+    customer_id = ""
+    if isinstance(raw_customer, str) and raw_customer.strip().startswith("cus_"):
+        customer_id = raw_customer.strip()
+    elif isinstance(raw_customer, Mapping):
+        candidate = str(raw_customer.get("id") or "").strip()
+        if not candidate.startswith("cus_"):
+            session_obj = raw_customer.get("customer_session")
+            if isinstance(session_obj, Mapping):
+                nested = session_obj.get("customer")
+                if isinstance(nested, str):
+                    candidate = nested.strip()
+                elif isinstance(nested, Mapping):
+                    candidate = str(nested.get("id") or "").strip()
+        if candidate.startswith("cus_"):
+            customer_id = candidate
+
+    assignments: dict[str, str] = {}
+    experiments = data.get("experiments_data")
+    if isinstance(experiments, Mapping):
+        raw_assignments = experiments.get("experiment_assignments")
+        if isinstance(raw_assignments, Mapping):
+            for key, val in raw_assignments.items():
+                name = str(key or "").strip()
+                if isinstance(val, str) and _ELEMENTS_EXPERIMENT_KEY_RE.fullmatch(name):
+                    assignments[name] = val.strip()
+
+    methods = _string_list(data.get("ordered_payment_method_types_and_wallets"))
+    if not methods:
+        specs = data.get("payment_method_specs")
+        if isinstance(specs, list):
+            for item in specs:
+                if isinstance(item, Mapping):
+                    mtype = str(item.get("type") or "").strip()
+                    if mtype:
+                        methods.append(mtype)
+    methods = list(dict.fromkeys(methods))
+
+    raw_strategies = data.get("browser_storage_strategies")
+    if raw_strategies is None and isinstance(data.get("link_settings"), Mapping):
+        raw_strategies = data["link_settings"].get("browser_storage_strategies")
+    storage_strategies = list(
+        dict.fromkeys(s for s in _string_list(raw_strategies) if _STORAGE_STRATEGY_RE.fullmatch(s))
+    )
+
+    passive = data.get("passive_captcha")
+    passive_map = passive if isinstance(passive, Mapping) else {}
+    site_key = str(passive_map.get("site_key") or passive_map.get("sitekey") or "").strip()
+    rqdata_present = bool(str(passive_map.get("rqdata") or "").strip())
+
+    return {
+        "session_id": session_id,
+        "config_id": config_id,
+        "customer_id": customer_id,
+        "object_id": str(data.get("id") or session_id).strip(),
+        "object_kind": str(data.get("object") or "elements_session").strip(),
+        "object_type": str(data.get("type") or "").strip(),
+        "livemode": bool(data.get("livemode")),
+        "merchant_id": str(data.get("merchant_id") or "").strip(),
+        "merchant_country": str(data.get("merchant_country") or "").strip().upper(),
+        "merchant_currency": str(data.get("merchant_currency") or "").strip().lower(),
+        "experiment_assignments": assignments,
+        "payment_method_types": methods,
+        "browser_storage_strategies": storage_strategies,
+        "passive_captcha_present": bool(site_key or rqdata_present),
+        "passive_captcha_site_key": site_key,
+        "passive_captcha_rqdata_present": rqdata_present,
+    }
 
 
 __all__ = [
@@ -1048,6 +1135,7 @@ __all__ = [
     "payment_intent_from_confirm",
     "payment_page_settled",
     "processor_from_checkout_url",
+    "project_elements_context",
     "public_checkout_id",
     "quote_from_payload",
     "rv_timestamp_from_script",
