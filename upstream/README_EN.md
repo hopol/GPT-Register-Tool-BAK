@@ -27,23 +27,11 @@
 
 - **Registration & OTP**: Dual-lane registration (built-in protocol + browser drivers), unified multi-provider email OTP and SMS verification, resumable checkpoints, and HTTP 200 AT verification.
 - **Account & Payment Workflows**: Liveness probing, layered 401 recovery, offline JWT inspection, Plus & GPT Team 5-seat trial detection, native Team hosted checkout extraction, protocol card payment, unified external paylink-server integration, and Codex / CPA / SUB2API import-export.
-- **Native Performance & Local-First Data**: In-process Rust Sentinel VM (zero Node.js dependency) paired with [5 domain PyO3 extensions (84 hot-path units)](docs/current/rust-acceleration.md); sharded configs, sessions, and runtime state stay local and Git-ignored.
+- **Native Performance & Local-First Data**: In-process Rust Sentinel VM (zero Node.js dependency) paired with [5 domain PyO3 extensions (89 hot-path units)](docs/current/rust-acceleration.md); sharded configs, sessions, and runtime state stay local and Git-ignored.
 
-Current release notes: [v2026.12.02](./docs/releases/release-v2026.12.02.md)
+Current release notes: [v2026.12.08](./docs/releases/release-v2026.12.08.md)
 
 ## Sponsor
-
-<img width="5728" height="672" alt="IPWO residential proxy" src="./docs/sponsors/ipwo.png" />
-
-[IPWO](https://www.ipwo.net) provides global residential proxy resources for ChatGPT automation tools, with multi-region IP selection and flexible proxy configuration.<br>
-It is suitable for registration proxies, isolated network environments, and automation tasks that require project-specific network exits.<br>
-Dynamic and static IP resources are available with free testing through the [IPWO trial portal](https://www.ipwo.net/?ref=githubGPT).
-
-<img width="5728" height="672" alt="ProxyLane residential proxy" src="./docs/sponsors/proxylane.png" />
-
-[ProxyLane](https://proxylane.dev/?utm_source=gpt-register-tool&utm_medium=partnership&utm_campaign=gpt-register-tool_sponsor_202610&utm_content=github_readme) residential proxies cover 195 countries, with 95%+ of IPs rated low-risk by Scamalytics, and targeting by city, ISP, and ASN.<br>
-Built for account ↔ proxy-slot binding: append a session name and city to the username to keep the same residential IP for up to 72 hours, and stay in the same city even when the IP rotates.<br>
-Chinese interface, USDT payments supported, and 30% off your first purchase with code GPTREG30.
 
 <img width="1024" height="120" alt="IPOasis global proxy" src="./docs/sponsors/ipoasis.png" />
 
@@ -68,7 +56,7 @@ With flexible geo-targeting, customizable plans, and stable connections for acco
 | **Protocol consistency & isolation** | Per-account sticky proxy binding, GeoIP-aligned locale & timezone headers, in-process Sentinel token minting, three-hop network preflight, and 403/429 circuit protection before consuming mailboxes or OTPs |
 | **Account health & governance** | Session JSON + SQLite dual index; concurrent liveness probing, offline JWT lightweight inspection (`--inspect-accounts`), layered 401 relogin recovery, auto 2FA enrollment, Plus & GPT Team 5-seat trial detection, and Codex / CPA / SUB2API import-export |
 | **16 payment methods & card engine** | 15 Plus methods routed via `sms_tool/pay_link/extract_server.py` to an external Paylink Extraction Server, plus native in-process GPT Team 5-seat trial checkout (`team_trial`) and non-CAPTCHA Stripe `cs_` / ChatGPT `oaics_` protocol card payment (stopping safely on 3DS challenges) |
-| **Native Rust acceleration** | `native/sentinel_vm/` compiles to an in-process `sentinel_vm.dll` FFI with **zero Node.js dependency**; 5 domain PyO3 extensions (84 `rust-anything` units) accelerate 175 hot CPU functions with 0 `unsafe` and 0 MinGW runtime DLLs; see [Rust acceleration](docs/current/rust-acceleration.md) |
+| **Native Rust acceleration** | `native/sentinel_vm/` compiles to an in-process `sentinel_vm.dll` FFI with **zero Node.js dependency**; 5 domain PyO3 extensions (89 `rust-anything` units) accelerate 196 hot CPU functions with 0 `unsafe` and 0 MinGW runtime DLLs; see [Rust acceleration](docs/current/rust-acceleration.md) |
 | **Modern desktop workbench** | Light / Dark / System theme modes and Chinese / English UI switching; live throughput & failure-class metrics bar, collapsible log/task drawer, inline proxy-pool speed testing, system tray & `Ctrl+Alt+R` hotkey, and one-click workspace backup/restore |
 
 ## Architecture Overview
@@ -79,7 +67,7 @@ With flexible geo-targeting, customizable plans, and stable connections for acco
 
 - **Five inward-only layers**: Surface → CLI / Command Adapters → Application Workflows → Provider / Driver / Persistence Adapters → Stdlib-only Foundation Kernel (`sms_tool/kernel/`), governed by `scripts/layer_manifest.json`.
 - **Dual read/write IPC**: `PythonBackendClient` runs write workflows over versioned `@@SMSWORKBENCH_V2@@` envelopes (passing proxy credentials via environment variables rather than `argv`), while `DesktopReadClient` queries a resident side-effect-free JSONL snapshot server.
-- **Native Rust core & CI gates**: `native/sentinel_vm/` provides the in-process Sentinel VM FFI; 5 consolidated domain PyO3 crates (84 `rust-anything` units) under `rust/` accelerate 175 hot functions (26,478 recorded cases 100% matched, 0 `unsafe`), guarded end-to-end by pre-commit and GitHub Actions CI ratchets.
+- **Native Rust core & CI gates**: `native/sentinel_vm/` provides the in-process Sentinel VM FFI; 5 consolidated domain PyO3 crates (89 `rust-anything` units) under `rust/` accelerate 196 hot functions (27,540 recorded cases 100% matched, 0 `unsafe`), guarded end-to-end by pre-commit and GitHub Actions CI ratchets.
 
 See [architecture and boundaries](docs/architecture.md), [desktop UI architecture](docs/current/ui-architecture.md), [Rust acceleration](docs/current/rust-acceleration.md), and [directory map](docs/directory-map.md).
 

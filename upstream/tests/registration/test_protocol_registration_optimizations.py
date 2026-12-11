@@ -309,8 +309,13 @@ def test_preflight_cache_reuses_recent_success_and_evicts_on_failure():
     rp.clear_preflight_cache()
 
 
-def test_remail_default_otp_timeout_is_tightened_to_60s():
+def test_remail_default_otp_timeout_and_resend_share_single_owner():
+    import json
+    from pathlib import Path
+
     from sms_tool.auth_flow import otp as auth_flow_otp
+    from sms_tool.mailbox import router as mailbox_router
+    from sms_tool.registration import otp_stages, otp_strategy
     from sms_tool.registration.handlers import RegistrationEmailWorkflow
 
     wf = RegistrationEmailWorkflow.__new__(RegistrationEmailWorkflow)
@@ -319,8 +324,13 @@ def test_remail_default_otp_timeout_is_tightened_to_60s():
         email_cfg={},
         mailbox=SimpleNamespace(provider="remail"),
     )
-    assert wf._otp_poll_timeout() == 60
-    assert auth_flow_otp._default_otp_timeout(wf.runtime.mailbox) == 60
+    assert mailbox_router.DEFAULT_REMAIL_OTP_TIMEOUT_SECONDS == 38
+    assert otp_strategy.DEFAULT_REMAIL_OTP_RESEND_AFTER_SECONDS == 20
+    assert wf._otp_poll_timeout() == mailbox_router.DEFAULT_REMAIL_OTP_TIMEOUT_SECONDS
+    assert auth_flow_otp._default_otp_timeout(wf.runtime.mailbox) == mailbox_router.DEFAULT_REMAIL_OTP_TIMEOUT_SECONDS
+    assert (
+        mailbox_router.default_otp_timeout_for_provider("remail") == mailbox_router.DEFAULT_REMAIL_OTP_TIMEOUT_SECONDS
+    )
 
     wf.runtime.mailbox = SimpleNamespace(provider="icloud_url")
     assert wf._otp_poll_timeout() == 300
@@ -329,6 +339,34 @@ def test_remail_default_otp_timeout_is_tightened_to_60s():
     wf.runtime.mailbox = SimpleNamespace(provider="remail")
     wf.runtime.otp.email_cfg = {"otp_timeout": 240}
     assert wf._otp_poll_timeout() == 240
+
+    # Pin config.example.json against the single Python owner so they never drift.
+    example_cfg = json.loads((Path(__file__).resolve().parents[2] / "config.example.json").read_text(encoding="utf-8"))
+    assert example_cfg["email_registration"]["remail_otp_resend_after_seconds"] == (
+        otp_strategy.DEFAULT_REMAIL_OTP_RESEND_AFTER_SECONDS
+    )
+
+    # Verify wait_email_otp passes the unified 20s default rather than a drifted 30s copy.
+    seen_resend_after: list[object] = []
+
+    def fake_poll(_mailbox, **kwargs):
+        seen_resend_after.append(kwargs.get("resend_after_seconds"))
+        return "123456"
+
+    stage_wf: Any = SimpleNamespace(
+        config={"email_registration": {}},
+        runtime=RegistrationRuntimeState(
+            mailbox=SimpleNamespace(provider="remail", email="demo@example.invalid"),
+            otp_send_dump={"client_auth_session_keys": ["email_verification_mode"], "signals": {}},
+            mailbox_service=SimpleNamespace(poll_otp=Mock()),
+        ),
+        r=SimpleNamespace(otp_poll=SimpleNamespace(poll=fake_poll, subject_keywords="code", resend=Mock())),
+        _otp_poll_timeout=lambda: mailbox_router.DEFAULT_REMAIL_OTP_TIMEOUT_SECONDS,
+        _abort=Mock(),
+        _otp_timeout_error=lambda: "email_otp_poll_timeout:mailbox_side_no_code",
+    )
+    otp_stages.wait_email_otp(stage_wf)
+    assert seen_resend_after == [otp_strategy.DEFAULT_REMAIL_OTP_RESEND_AFTER_SECONDS]
 
 
 def test_post_registration_skips_duplicate_deep_liveness_when_at_probe_200(tmp_path):
@@ -565,7 +603,7 @@ def test_account_pipeline_timing_and_router_remail_default_timeout():
         mailbox_router.poll_email_otp(SimpleNamespace(provider="remail"))
         mailbox_router.poll_email_otp(SimpleNamespace(provider="icloud_url"))
         mailbox_router.poll_email_otp(SimpleNamespace(provider="remail"), timeout=0)
-    assert seen_timeouts == [60, 300, 0]
+    assert seen_timeouts == [mailbox_router.DEFAULT_REMAIL_OTP_TIMEOUT_SECONDS, 300, 0]
 
 
 def test_persist_registration_result_skips_deep_liveness_for_response_access_token_probe(tmp_path):
@@ -1063,13 +1101,15 @@ def test_prune_stale_registration_checkpoints_respects_stage_ttls(tmp_path):
         "storage": {"sqlite_path": str(tmp_path / "accounts.sqlite3")},
         "runtime": {"directory": str(tmp_path)},
     }
+    assert checkpoints.DEFAULT_PRE_CREATE_CHECKPOINT_TTL_SECONDS == 2 * 3600
     now = int(time.time())
     checkpoints.init_database(runtime_config=config)
     conn = checkpoints._connect(runtime_config=config)
     try:
         rows = [
-            ("old-pre@example.test", "mailbox_ready", now - 10 * 86400),
-            ("fresh-pre@example.test", "mailbox_ready", now - 2 * 86400),
+            ("old-pre@example.test", "mailbox_ready", now - 3 * 3600),
+            ("stale-auth-flow@example.test", "auth_flow", now - 2 * 86400),
+            ("fresh-pre@example.test", "identity_ready", now - 30 * 60),
             ("old-post@example.test", "at_probe_pending", now - 40 * 86400),
             ("mid-post@example.test", "at_probe_pending", now - 10 * 86400),
         ]
@@ -1086,7 +1126,7 @@ def test_prune_stale_registration_checkpoints_respects_stage_ttls(tmp_path):
         conn.close()
 
     pruned = checkpoints.prune_stale_registration_checkpoints(runtime_config=config)
-    assert pruned == 2
+    assert pruned == 3
 
     conn = checkpoints._connect(runtime_config=config)
     try:
@@ -1900,3 +1940,269 @@ def test_otp_validate_409_recovers_when_session_already_advanced_to_about_you():
     except _AbortExc as exc:
         assert "email_otp_validate:" in str(exc)
     assert follow_redir.call_count == 1
+
+
+def test_drop_already_registered_prioritizes_fresh_mailboxes_over_repeat_failures(tmp_path):
+    from sms_tool.registration import batch_runner
+    from sms_tool.registration.retry_guard import RegistrationRetryGuard
+
+    guard_path = tmp_path / "guard.json"
+    guard = RegistrationRetryGuard(
+        {"registration": {"retry_policy": {"cross_batch_cooldown_seconds": 60}}}, path=guard_path
+    )
+    # Record historical consecutive failures whose cooldown has already expired.
+    guard.record(
+        "chronic@example.invalid", failure_class="mailbox", error="email_otp_poll_timeout:mailbox_side_no_code"
+    )
+    guard.record(
+        "chronic@example.invalid", failure_class="mailbox", error="email_otp_poll_timeout:mailbox_side_no_code"
+    )
+    guard.record(
+        "chronic@example.invalid", failure_class="mailbox", error="email_otp_poll_timeout:mailbox_side_no_code"
+    )
+    guard.record("once@example.invalid", failure_class="mailbox", error="email_otp_poll_timeout:mailbox_side_no_code")
+    # Expire chronic's cooldown so it stays eligible, just deprioritized behind untouched addresses.
+    raw = guard._read()
+    raw["chronic@example.invalid"]["cooldown_until"] = 1
+    guard._write(raw)
+
+    pool = [
+        SimpleNamespace(email="chronic@example.invalid"),
+        SimpleNamespace(email="once@example.invalid"),
+        SimpleNamespace(email="fresh-a@example.invalid"),
+        SimpleNamespace(email="fresh-b@example.invalid"),
+    ]
+    with (
+        patch.object(batch_runner, "CFG", {"registration": {"skip_registered_mailboxes": True}}),
+        patch.object(batch_runner, "get_account_records", return_value={}),
+        patch.object(batch_runner, "get_registration_checkpoints", return_value={}),
+        patch.object(batch_runner, "list_account_records", return_value=[]),
+        patch.object(batch_runner, "RegistrationRetryGuard", lambda _cfg: guard),
+    ):
+        kept, skipped, skipped_dead = batch_runner._drop_already_registered(pool)
+
+    assert skipped == []
+    assert skipped_dead == []
+    assert [mb.email for mb in kept] == [
+        "fresh-a@example.invalid",
+        "fresh-b@example.invalid",
+        "once@example.invalid",
+        "chronic@example.invalid",
+    ]
+
+
+def test_retry_guard_escalates_cooldown_on_repeat_mailbox_no_code(tmp_path):
+    from sms_tool.registration.retry_guard import RegistrationRetryGuard
+
+    guard = RegistrationRetryGuard(
+        {"registration": {"retry_policy": {"cross_batch_cooldown_seconds": 1800}}},
+        path=tmp_path / "guard.json",
+        threshold=2,
+    )
+    email = "repeat@example.invalid"
+    durations: list[int] = []
+    for _ in range(6):
+        guard.record(email, failure_class="mailbox", error="email_otp_poll_timeout:mailbox_side_no_code")
+        row = guard._read()[email]
+        until = int(row["cooldown_until"])  # type: ignore[arg-type]
+        last = int(row["last_attempt_at"])  # type: ignore[arg-type]
+        durations.append(max(0, until - last))
+
+    assert durations == [0, 1800, 3600, 7200, 14400, 21600]
+    assert guard.failure_counts() == {email: 6}
+
+
+def test_interleave_by_exit_ip_spreads_collapsed_proxy_slots():
+    from sms_tool.registration.batch_runner import _interleave_by_exit_ip
+
+    proxies = ["p1", "p2", "p3", "p4", "p5"]
+    ips = {"p1": "82.40.72.55", "p2": "82.40.72.55", "p3": "82.40.72.55", "p4": "24.181.220.174", "p5": "66.177.93.222"}
+    assert _interleave_by_exit_ip(proxies, ips) == ["p1", "p4", "p5", "p2", "p3"]
+
+
+def test_batch_runner_soft_rotates_away_from_no_code_slot_and_shared_exit_ip():
+    from sms_tool.registration import batch_runner
+
+    class _NoopGuard:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def blocked_email_states(self):
+            return {}
+
+        def failure_counts(self):
+            return {}
+
+        def check(self, _email):
+            return {"deferred": False, "dead_end": False, "quarantined": False}
+
+        def record(self, *_a, **_kw):
+            pass
+
+    pool = [
+        "http://slot-a.example.invalid:2000",
+        "http://slot-b.example.invalid:2000",
+        "http://slot-c.example.invalid:2000",
+    ]
+    # slot-a and slot-b collapsed onto the same exit IP; slot-c has a clean IP.
+    exit_ip_map = {
+        pool[0]: "82.40.72.55",
+        pool[1]: "82.40.72.55",
+        pool[2]: "66.177.93.222",
+    }
+    seen_proxies: list[str] = []
+    seen_generations: list[int] = []
+
+    def run_email(**kwargs):
+        seen_proxies.append(str(kwargs["proxy"]))
+        seen_generations.append(int(kwargs["proxy_metadata"]["rotation_generation"]))
+        if len(seen_proxies) == 1:
+            return {
+                "success": False,
+                "email": kwargs["mailbox"].email,
+                "error": "email_otp_poll_timeout:mailbox_side_no_code",
+                "failure_class": "mailbox",
+            }
+        return {"success": True, "email": kwargs["mailbox"].email}
+
+    mailboxes = [SimpleNamespace(email=f"u{i}@example.invalid") for i in range(2)]
+    with (
+        patch.object(batch_runner, "CFG", {"email_registration": {}, "registration": {"driver": "protocol"}}),
+        patch.object(batch_runner, "select_registration_proxy_pool", side_effect=lambda values, _: list(values)),
+        patch.object(batch_runner, "refresh_proxy_sid", side_effect=lambda p: p),
+        patch.object(batch_runner, "_cached_exit_ip", side_effect=lambda p: exit_ip_map.get(str(p or ""), "")),
+        patch.object(batch_runner, "ProxyHealthTracker") as health_tracker,
+        patch.object(batch_runner, "RegistrationRetryGuard", _NoopGuard),
+        patch.object(batch_runner, "get_account_records", return_value={}),
+        patch.object(batch_runner, "get_registration_checkpoints", return_value={}),
+    ):
+        results = batch_runner.run_batch_impl(
+            count=2,
+            proxy_pool=pool,
+            mailboxes=mailboxes,
+            workers=1,
+            max_attempts=1,
+            retry_delay_seconds=0,
+            run_email_func=run_email,
+            registration_driver="protocol",
+        )
+
+    assert len(results) == 2
+    assert seen_proxies == [pool[0], pool[2]]
+    assert seen_generations == [0, 1]
+    # ProxyHealthTracker is only called for the succeeding account, never polluted by mailbox_side_no_code.
+    assert health_tracker.return_value.record.call_count == 1
+    assert health_tracker.return_value.record.call_args.kwargs["ok"] is True
+
+
+def test_registration_network_preflight_runs_three_edge_checks_concurrently_and_caches_cf_country():
+    import threading
+    from sms_tool.registration import preflight as rp
+
+    rp.clear_preflight_cache()
+    barrier = threading.Barrier(3, timeout=3.0)
+
+    class FakeSession:
+        def __init__(self):
+            self.proxies = {}
+
+        def close(self):
+            pass
+
+    def fake_req(_session, _method, _url, **_kwargs):
+        barrier.wait()
+        return SimpleNamespace(status_code=200, text="", headers={"CF-IPCountry": "US"})
+
+    proxy = "http://user_sid111111-country-us:pw@proxyus.example:2000"
+    with (
+        patch.object(rp, "_transport_session", lambda: FakeSession()),
+        patch.object(rp, "request_with_retry", side_effect=fake_req),
+        patch.object(rp, "auth_fingerprint_capabilities", lambda: {"missing": []}),
+        patch.object(rp, "curl_cffi_capabilities", lambda: {"version_ok": True}),
+    ):
+        verdict = rp.registration_network_preflight(proxy, proxy_attempts=1, use_cache=True)
+
+    assert verdict["ok"] is True
+    assert verdict["country_code"] == "US"
+    cached = rp.fresh_preflight_verdict("http://user_sid222222-country-us:pw@proxyus.example:2000")
+    assert cached is not None
+    assert cached["ok"] is True
+    assert cached["country_code"] == "US"
+    rp.clear_preflight_cache()
+
+
+def test_static_registration_pool_skips_duplicate_geo_scheme_probes_when_openai_preflight_is_fresh():
+    from sms_tool.registration import batch_runner, preflight as rp
+
+    rp.clear_preflight_cache()
+    proxies = [
+        "http://user_sidaaaaaa-country-us:pw@proxyus.example:2000",
+        "http://user_sidbbbbbb-country-us:pw@proxyus.example:2000",
+        "http://user_sidcccccc-country-us:pw@proxyus.example:2000",
+    ]
+    store_key = (rp._gateway_cache_key(proxies[0]), "https://chatgpt.com", "https://auth.openai.com", "browser")
+    with rp._PREFLIGHT_CACHE_LOCK:
+        rp._PREFLIGHT_CACHE[store_key] = (
+            rp.time.monotonic() + 120.0,
+            {"ok": True, "profile": "firefox144", "country_code": "US"},
+        )
+
+    try:
+        with (
+            patch.object(batch_runner, "ProxyHealthTracker") as tracker_cls,
+            patch.object(
+                batch_runner,
+                "_cached_exit_ip",
+                return_value="",
+            ),
+            patch("sms_tool.phone.phone_proxy._probe_proxy_live") as live_probe,
+        ):
+            tracker = tracker_cls.return_value
+            tracker.rank.side_effect = lambda items: list(items)
+            selected = batch_runner._select_static_registration_pool(proxies)
+
+        assert list(selected) == proxies
+        assert selected.actual_countries == {p: "US" for p in proxies}
+        assert live_probe.call_count == 0
+    finally:
+        rp.clear_preflight_cache()
+
+
+def test_phone_proxy_rotates_dead_sticky_sid_and_avoids_follower_stampede(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from sms_tool.phone import phone_proxy
+
+    cache_file = tmp_path / "phone_proxy_probe_cache.json"
+    proxies = [f"http://user_sid{i:06d}-country-us:pw@proxyus.example:2000" for i in range(4)]
+    barrier = threading.Barrier(4, timeout=3.0)
+    calls: list[str] = []
+    lock = threading.Lock()
+
+    def flaky_live(candidate: str, expected_country: str = "") -> dict:
+        with lock:
+            calls.append(candidate)
+            attempt_no = len(calls)
+        if attempt_no == 1:
+            raise RuntimeError("curl: (28) Operation timed out")
+        return {"ok": True, "ip": "198.51.100.7", "country_code": expected_country or "US", "country": "US"}
+
+    with (
+        patch.object(phone_proxy, "_cache_path", return_value=cache_file),
+        patch.object(phone_proxy, "_TRANSIENT_CACHE", {}),
+        patch.object(phone_proxy, "_probe_proxy_live", side_effect=flaky_live),
+    ):
+
+        def worker(p: str) -> dict:
+            barrier.wait()
+            return phone_proxy.probe_proxy_with_scheme_detection(p, "US", use_cache=True)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(worker, proxies))
+
+    assert all(item["ok"] for item in outcomes)
+    assert all(item["proxy"].startswith("http://") for item in outcomes)
+    # Singleflight leader rotated its dead sticky SID once (2 calls total), cached http://,
+    # and never fell back to socks5h:// or woke a 3-follower stampede.
+    assert len(calls) == 2
+    assert all(c.startswith("http://") for c in calls)
