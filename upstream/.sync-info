@@ -1,5 +1,5 @@
-commit=6754574bb936ae3bff3e822c9c1573ab7b93f6c8
-timestamp=2026-12-11T17:31:48Z
+commit=f5c9465a5aae585d6f3fb451b8b35a94a0936c64
+timestamp=2026-12-16T13:06:07Z
 upstream_url=https://github.com/2951461586/GPT-Register-Tool
 upstream_branch=main
-source_ref=v2026.12.08
+source_ref=v2026.12.08-3-gf5c9465a
