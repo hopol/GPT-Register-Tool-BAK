@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from ..kernel.native_loader import load_native_module
 from ..kernel.payment_contract import PAYMENT_LEGACY_POOL_KEYS, PaymentStage, method_payment_config
 from .entry import (
     USER_SID_RE,
@@ -28,8 +29,26 @@ from .entry import (
 
 _KOOKEEY_PASSWORD_RE = re.compile(r"^(?P<base>.+?)-(?P<cc>[A-Za-z]{2})-(?P<sid>[A-Za-z0-9]+)-(?P<ttl>\d+[smhd])$")
 
+_NATIVE_PROXY_ROUTING = load_native_module(
+    "sms-kernel-rs", "sms_kernel_rs.proxy_routing", "RUST_ANYTHING_UNIT_PROXY_ROUTING"
+)
+_NATIVE_PARSE_LANE_PROXY_POOL = getattr(_NATIVE_PROXY_ROUTING, "parse_lane_proxy_pool", None)
+_NATIVE_CANONICAL_LANE_POOL = getattr(_NATIVE_PROXY_ROUTING, "canonical_lane_pool", None)
+_NATIVE_CANONICAL_PAYMENT_POOLS = getattr(_NATIVE_PROXY_ROUTING, "canonical_payment_pools", None)
+_NATIVE_PROXY_POOL_FOR = getattr(_NATIVE_PROXY_ROUTING, "proxy_pool_for", None)
+_NATIVE_LEGACY_MAILBOX_PROXY_CANDIDATES = getattr(_NATIVE_PROXY_ROUTING, "legacy_mailbox_proxy_candidates", None)
+
 
 def parse_lane_proxy_pool(value: Any) -> list[str]:
+    if _NATIVE_PARSE_LANE_PROXY_POOL is not None:
+        native_value: Any = value
+        if isinstance(value, tuple):
+            native_value = list(value)
+        if isinstance(native_value, (str, list)):
+            try:
+                return list(_NATIVE_PARSE_LANE_PROXY_POOL(native_value))
+            except TypeError:
+                pass
     if isinstance(value, str):
         values = re.split(r"[\r\n,;]+", value)
     elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
@@ -51,6 +70,15 @@ def canonical_lane_pool(config: Mapping[str, Any] | None, lane: str) -> list[str
     the default: every resolver then keeps using its legacy keys unchanged.
     Accepts either a bare list or ``{"pool"|"proxies"|"default": [...]}``.
     """
+    if (
+        _NATIVE_CANONICAL_LANE_POOL is not None
+        and (config is None or isinstance(config, dict))
+        and isinstance(lane, str)
+    ):
+        try:
+            return _NATIVE_CANONICAL_LANE_POOL(config, lane)
+        except TypeError:
+            pass
     lanes = _section(_section(config, "proxy"), "lanes")
     entry = lanes.get(lane)
     if entry is None:
@@ -68,6 +96,11 @@ def canonical_payment_pools(config: Mapping[str, Any] | None) -> dict[str, list[
     Shape: ``{"pools": {"US": [...], "JP": [...]}, "default": [...]}``; a bare
     list is accepted as the default pool.  Returns ``None`` when absent.
     """
+    if _NATIVE_CANONICAL_PAYMENT_POOLS is not None and (config is None or isinstance(config, dict)):
+        try:
+            return _NATIVE_CANONICAL_PAYMENT_POOLS(config)
+        except TypeError:
+            pass
     lanes = _section(_section(config, "proxy"), "lanes")
     entry = lanes.get("payment")
     if entry is None:
@@ -96,6 +129,11 @@ def proxy_pool_for(config: Mapping[str, Any] | None, lane: str) -> list[str]:
     the registration pool as a legacy fallback. Persisted accounts can further
     restore their exact registration affinity in ``select_operation_proxy``.
     """
+    if _NATIVE_PROXY_POOL_FOR is not None and (config is None or isinstance(config, dict)) and isinstance(lane, str):
+        try:
+            return list(_NATIVE_PROXY_POOL_FOR(config, lane))
+        except TypeError:
+            pass
     canonical = canonical_lane_pool(config, lane)
     if canonical:
         return canonical
@@ -439,6 +477,15 @@ def legacy_mailbox_proxy_candidates(
     operation_proxy: str | None = None,
 ) -> list[str]:
     """Resolve legacy mailbox proxy candidates from a config mapping."""
+    if (
+        _NATIVE_LEGACY_MAILBOX_PROXY_CANDIDATES is not None
+        and (config is None or isinstance(config, dict))
+        and (operation_proxy is None or isinstance(operation_proxy, str))
+    ):
+        try:
+            return list(_NATIVE_LEGACY_MAILBOX_PROXY_CANDIDATES(config, operation_proxy))
+        except TypeError:
+            pass
     cfg = config if isinstance(config, Mapping) else {}
     email_cfg = _section(cfg, "email_registration")
     proxy_cfg = _section(cfg, "proxy")

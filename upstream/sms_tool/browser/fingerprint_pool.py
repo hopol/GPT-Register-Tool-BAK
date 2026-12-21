@@ -529,7 +529,7 @@ def build_browser_environment(
 # Mirrors turb-gpt-free-register's ``validate_browser_profile`` (config/browser.py)
 # and aBaiFreeGPT's ``ProtocolEnvironmentProfile.validate()``.  The browser path
 # deliberately does NOT own the UA / client-hints / platform — the anti-detect
-# provider (Roxy, Cloak, Camoufox) does — so turb's UA/Client-Hints cross-checks
+# provider (Roxy, Cloak, Camoucat) does — so turb's UA/Client-Hints cross-checks
 # are intentionally skipped here.  Every field the browser path actually emits is
 # verified instead.
 #
@@ -546,7 +546,7 @@ def _range_issue(profile: Mapping[str, Any], key: str, bounds: tuple[float, floa
     """Return an issue for ``key`` when it is present but out of range.
 
     Absent keys are ignored on purpose: the browser path lets the anti-detect
-    provider own whatever it does not emit (screen size for Roxy/Cloak/Camoufox,
+    provider own whatever it does not emit (screen size for Roxy/Cloak/Camoucat,
     for example), so a missing field is normal here, not a contradiction.
     """
     value = profile.get(key)
@@ -571,6 +571,9 @@ def validate_browser_profile(profile: Any) -> list[str]:
     """
     if not isinstance(profile, Mapping):
         return [f"profile must be a mapping, got {type(profile).__name__}"]
+    # Deliberately pure Python: the retired ``browser-fingerprint-validate-rs``
+    # unit measured 0.5x (PyO3 crossing + ``list[str]`` return cost more than
+    # the validation itself; 2026-12-20 deep scan).
     issues: list[str] = []
 
     language = str(profile.get("navigator_language") or "").strip()

@@ -211,10 +211,6 @@ def _load_heavy_deps() -> None:
             run_email = _re2
 
 
-def _registration_proxy_lane(registration_driver: object = None) -> str:
-    return cli_dispatch.registration_proxy_lane(registration_driver, CFG)
-
-
 def _configured_registration_proxy(registration_driver: object = None, tracker=None) -> str:
     return cli_dispatch.configured_registration_proxy(CFG, registration_driver, tracker=tracker)
 
@@ -331,6 +327,7 @@ def build_parser():
         core,
         email_change,
         one_click,
+        password,
         payment,
         paypal,
         proxy,
@@ -350,6 +347,7 @@ def build_parser():
     codex.register(parser)
     one_click.register(parser)
     email_change.register(parser)
+    password.register(parser)
     proxy.register(parser)
 
     return parser
@@ -431,17 +429,7 @@ def main():
         if failures:
             raise SystemExit(3)
         return
-    if args.change_email:
-        from .accounts.account_email_change import EmailChangeRequest, change_email_batch, load_change_email_accounts
-        from .commands.email_change import run_change_email
-
-        run_change_email(
-            args,
-            load_accounts=load_change_email_accounts,
-            change_email_batch=change_email_batch,
-            request_type=EmailChangeRequest,
-            emit_result=emit_result,
-        )
+    if _dispatch_protocol_account_commands(args):
         return
     if args.rebuild_sqlite:
         _load_storage_deps()
@@ -523,6 +511,39 @@ def main():
         raise SystemExit(2) from None
 
     _main_registration_pipeline(args, base_dir)
+
+
+def _dispatch_protocol_account_commands(args) -> bool:
+    """Protocol account commands (email change, batch password setting)."""
+    if args.change_email:
+        from .accounts.account_email_change import EmailChangeRequest, change_email_batch, load_change_email_accounts
+        from .commands.email_change import run_change_email
+
+        run_change_email(
+            args,
+            load_accounts=load_change_email_accounts,
+            change_email_batch=change_email_batch,
+            request_type=EmailChangeRequest,
+            emit_result=emit_result,
+        )
+        return True
+    if getattr(args, "set_password", False):
+        from .accounts.password_set import (
+            PasswordSetRequest,
+            load_password_set_accounts,
+            set_password_batch,
+        )
+        from .commands.password_set import run_set_password
+
+        run_set_password(
+            args,
+            load_accounts=load_password_set_accounts,
+            password_batch=set_password_batch,
+            request_type=PasswordSetRequest,
+            emit_result=emit_result,
+        )
+        return True
+    return False
 
 
 def _main_early_commands(args) -> bool:
@@ -955,6 +976,14 @@ def _extract_payment_link(args):
     return payment_commands.extract_payment_link(args, _payment_command_context())
 
 
+def _extract_server_quota(args):
+    return payment_commands.extract_server_quota(args, _payment_command_context())
+
+
+def _seashore_quota(args):
+    return payment_commands.seashore_quota(args, _payment_command_context())
+
+
 def _dispatch_payment_cli(args) -> bool:
     if args.list_payment_methods:
         _list_payment_methods()
@@ -964,6 +993,12 @@ def _dispatch_payment_cli(args) -> bool:
         return True
     if args.extract_payment_link:
         _extract_payment_link(args)
+        return True
+    if getattr(args, "extract_server_quota", False):
+        _extract_server_quota(args)
+        return True
+    if getattr(args, "seashore_quota", False):
+        _seashore_quota(args)
         return True
     if getattr(args, "protocol_card_quote", False) or getattr(args, "protocol_card_pay", False):
         _protocol_card_payment(args)

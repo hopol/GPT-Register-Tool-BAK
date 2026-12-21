@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from sms_tool.mailbox import quarantine as quarantine
+from sms_tool.mailbox_vocab import quarantine as quarantine
 from sms_tool.mailbox.errors import MailboxEndpointUnavailableError
 from sms_tool.mailbox.poll import _poll_otp_with_settle
 from sms_tool.mailbox.types import MailboxAccount
@@ -85,7 +85,7 @@ def test_browser_poll_does_not_swallow_terminal_provider_errors(error, monkeypat
             Mock(),
             browser=Mock(),
             page=Mock(),
-            driver_name="camoufox",
+            driver_name="camoucat",
             subject_keyword="code",
             timeout=300,
             issued_after_unix=0,

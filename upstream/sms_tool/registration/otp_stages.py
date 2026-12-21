@@ -244,6 +244,34 @@ def _reference_lane_polls_anyway(workflow: RegistrationWorkflow) -> bool:
     return bool(callable(probe) and probe() is True)
 
 
+def _password_lane_polls_anyway(workflow: RegistrationWorkflow) -> bool:
+    probe = getattr(workflow, "_password_lane_active", None)
+    return bool(callable(probe) and probe() is True)
+
+
+def _resend_email_otp(workflow: RegistrationWorkflow) -> Any:
+    """Ask for a second code, then re-read the transaction dump.
+
+    ``otp_send_dump`` is what ``passwordless_arm_armed`` and
+    ``_otp_timeout_error`` read.  Without the refresh a resend that re-armed
+    the challenge would leave the pre-resend shape in place, so the timeout
+    would be attributed to the transaction the resend just replaced.
+    """
+    r = workflow.r
+    s = workflow.runtime
+    response = r.otp_poll.resend(
+        s.session,
+        s.auth_base,
+        s.base_headers,
+        current_url=s.signup_state.get("url", ""),
+        mode="passwordless" if s.registration_mode == "passwordless" else "send",
+    )
+    dump = r._fetch_client_auth_session_dump(s.session, s.auth_base, s.base_headers, "after_otp_resend")
+    if isinstance(dump, dict) and dump:
+        s.otp_send_dump = dump
+    return response
+
+
 def wait_email_otp(workflow: RegistrationWorkflow) -> None:
     r = workflow.r
     s = workflow.runtime
@@ -260,13 +288,18 @@ def wait_email_otp(workflow: RegistrationWorkflow) -> None:
     #
     # 单独一个错误名而不是给 ``email_otp_poll_timeout`` 加后缀：这条路径
     # **根本没轮询**，说「poll timeout」会让日志撒谎。
-    if otp_dispatch_verdict(s.otp_send_dump) == "stuck" and _reference_lane_polls_anyway(workflow):
+    stuck = otp_dispatch_verdict(s.otp_send_dump) == "stuck"
+    reference_polls = stuck and _reference_lane_polls_anyway(workflow)
+    password_polls = stuck and _password_lane_polls_anyway(workflow)
+    if stuck and (reference_polls or password_polls):
         # 2026-10-12 lane5：三个被本判据止损的地址，邮箱里**都**收到了验证码邮件
         # （04:41–04:42），而此时 ``user/register`` 已 200、地址已被消耗。参考项目
         # 从不读这个标记，发完 OTP 直接轮询邮箱。lane 下 pending 因此不是「码不会来」
-        # 的证据，照常轮询；标记仍留在 dump 里供超时归因。
-        _emit(_LOGGER, "  Email OTP send still shows pending; reference lane polls the mailbox anyway")
-    elif otp_dispatch_verdict(s.otp_send_dump) == "stuck":
+        # 的证据，照常轮询；标记仍留在 dump 里供超时归因。密码泳道同样已经完成
+        # ``user/register``，此时止损只会白耗一个地址，故与 reference lane 一致。
+        lane = "reference lane" if reference_polls else "password lane"
+        _emit(_LOGGER, "  Email OTP send still shows pending; %s polls the mailbox anyway", lane)
+    elif stuck:
         # 事务臂判据（F3，2026-10-08）：本 run 走密码泳道、而 dump 显示服务端把这次
         # 注册架在了 passwordless 验证臂上。这是**事务臂**证据，不是出口证据 ——
         # 换出口改不了服务端选臂，所以错误串带 ``arm_mismatch`` 后缀，
@@ -283,13 +316,7 @@ def wait_email_otp(workflow: RegistrationWorkflow) -> None:
         timeout=workflow._otp_poll_timeout(),
         issued_after_unix=s.otp_issued_after,
         proxy=s.proxy,
-        resend_callback=lambda: r.otp_poll.resend(
-            s.session,
-            s.auth_base,
-            s.base_headers,
-            current_url=s.signup_state.get("url", ""),
-            mode="passwordless" if s.registration_mode == "passwordless" else "send",
-        ),
+        resend_callback=lambda: _resend_email_otp(workflow),
         resend_after_seconds=s.email_cfg.get(
             "remail_otp_resend_after_seconds", DEFAULT_REMAIL_OTP_RESEND_AFTER_SECONDS
         ),

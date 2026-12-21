@@ -48,11 +48,13 @@ Directory layout (since 2026-09-06):
   protocol, config keys, and region matrix search.
 - [Protocol Payment Architecture](current/protocol-payment-enhancement.md) - 协议支付提链的现行路由/执行/归一契约
   提取器与终端报告契约。
+- [Paylink Extraction Server](current/paylink-extract-server.md) - 外部提链服务器的
+  API Base / CDK 来源、HTTP 契约与错误码（仓库只含客户端）。
 - [Troubleshooting](TROUBLESHOOTING.md) - 故障 → 编号检查清单（先跑
   `python -m sms_tool --doctor`）。每条清单按顺序可执行，并指向负责该行为的
   `file.py:line`。排错时**先读这个**，再去读契约文档。
 - [Rust Acceleration](current/rust-acceleration.md) - `native/sentinel_vm/` 进程内
-  Rust Sentinel FFI（零 Node.js 依赖）与 5 个领域 PyO3 扩展（89 个热点单元）的覆盖范围、实测加速比与开关约定。
+  Rust Sentinel FFI（零 Node.js 依赖）与 5 个领域 PyO3 扩展（88 个热点单元）的覆盖范围、实测加速比与开关约定。
 - [Type Checking](current/typing.md) - pyright 逐文件 ratchet：为什么是 ratchet、
   如何安装与运行、修一条类型错误的首选写法。
 - [C# Gates](current/dotnet-gates.md) - C# 构建告警门禁：零基线、为什么解析控制台
@@ -64,9 +66,11 @@ Directory layout (since 2026-09-06):
 
 ## Release notes（docs/releases/，一个发布标签一份，不回写）
 
+- [v2026.12.20 发布说明](releases/release-v2026.12.20.md) - 新增 Seashore/CDK 提链适配与 Rust 代理引擎 `https://`/边缘探测，桌面列表读物化列提速，修复密码泳道 OTP 重发、出口国家审计 unknown 与 Rust/Python 解析差异，并回退低倍率 Rust 单元。
+- [v2026.12.19 发布说明](releases/release-v2026.12.19.md) - WPF 注册密码设置与批量补设/重置密码（路径 A/B、邮箱 OTP、2FA、并发写回），密码泳道 pending 不再提前中止，以及住宅代理池测活/优惠检测和批量 2FA 修复。
 - [v2026.12.08 发布说明](releases/release-v2026.12.08.md) - 扩展 5 大领域 PyO3 至 89 单元 · 196 函数并由 `sentinel_vm` 单源接管 `RequirementsToken`，落地协议注册三端并发预检、零网络选池与优惠复用、轻量 Prime、`proxy-pool-rs` 动态粘性 SID 透传、`partial_registered` 自动重登转正及全历史 `gitleaks` 门禁。
 - [v2026.12.02 发布说明](releases/release-v2026.12.02.md) - 收口 5 个领域 PyO3 扩展（82 单元 · 160 函数）并新增 Tokio 代理池，落地 WPF 主题引擎与 GPU 侧栏重构，完成协议注册提速/实网修复、协议绑卡 P0 对齐、内核解耦与依赖升级（#33、#34）。
-- [v2026.11.28 发布说明](releases/release-v2026.11.28.md) - 修复 `camoufox 0.5.9` 启动崩溃（#32），新增协议绑卡支付工作流与桌面端窗口，扩展 `rust-anything` PyO3 热点至全仓 62 个 crate · 122 个函数（20,848/20,848 用例一致），并完成五层架构收口与退役残留清理。
+- [v2026.11.28 发布说明](releases/release-v2026.11.28.md) - 修复 `camoucat 0.5.9` 启动崩溃（#32），新增协议绑卡支付工作流与桌面端窗口，扩展 `rust-anything` PyO3 热点至全仓 62 个 crate · 122 个函数（20,848/20,848 用例一致），并完成五层架构收口与退役残留清理。
 - [v2026.11.25 发布说明](releases/release-v2026.11.25.md) - GPT Team 5 席位试用优惠检测与原生进程内托管提链（`team_trial`，无需外部 CDK）、
   AT 401 重登恢复链路升级（独立 `relogin` 代理泳道、OTP 前换出口、旧号无密码回退与探活闪断重试）、
   新增 Wave-3/Wave-4 共 8 个 `rust-anything` PyO3 扩展（全仓 22 个 crate · 42 函数 · 5,609/5,609 用例一致），以及退役驱动壳与未用导入清理。

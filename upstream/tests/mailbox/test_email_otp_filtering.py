@@ -3,6 +3,8 @@ from typing import TypeVar
 from unittest import mock
 from sms_tool.codex import oauth as codex_oauth
 from sms_tool.mailbox import router as mailbox_module
+from sms_tool.mailbox import config as mailbox_config
+from sms_tool.mailbox import polling as mailbox_polling
 from sms_tool.mailbox.router import (
     MailboxAccount,
     _email_otp_candidate,
@@ -89,6 +91,20 @@ class EmailOtpFilteringTests(unittest.TestCase):
         self.assertEqual(codex_oauth.LOGIN_EMAIL_OTP_SUBJECT_KEYWORD, LOGIN_EMAIL_OTP_SUBJECT_KEYWORD)
         self.assertNotEqual(LOGIN_EMAIL_OTP_SUBJECT_KEYWORD, REGISTRATION_EMAIL_OTP_SUBJECT_KEYWORD)
 
+    def test_login_keyword_matches_a_localised_vietnamese_subject(self):
+        mailbox = MailboxAccount(email="target@hotmail.com", provider="remail")
+        message = self._message("Mã đăng nhập ChatGPT tạm thời của bạn")
+        message["bodyPreview"] = "Mã đăng nhập tạm thời của bạn là 493682."
+
+        candidate = _email_otp_candidate(
+            mailbox,
+            message,
+            keyword=LOGIN_EMAIL_OTP_SUBJECT_KEYWORD,
+            issued_after_unix=0,
+        )
+
+        self.assertEqual(_required(candidate)["otp"], "493682")
+
     def test_otp_extractor_ignores_hex_color_context(self):
         text = 'style="color:#123456" Your ChatGPT verification code is 654321.'
         self.assertEqual(_extract_otp_from_text(text), "654321")
@@ -167,10 +183,10 @@ class EmailOtpFilteringTests(unittest.TestCase):
         newer["bodyPreview"] = "Enter this temporary verification code to continue:\n\n169441"
 
         with mock.patch.object(
-            mailbox_module, "mailbox_email_config", return_value={"otp_settle_seconds": 0.01, "otp_poll_interval": 0.01}
+            mailbox_config, "mailbox_email_config", return_value={"otp_settle_seconds": 0.01, "otp_poll_interval": 0.01}
         ):
             with mock.patch.object(
-                mailbox_module, "fetch_mailbox_messages", side_effect=[[first], [newer, first], [newer, first]]
+                mailbox_polling, "fetch_mailbox_messages", side_effect=[[first], [newer, first], [newer, first]]
             ):
                 code = mailbox_module.poll_email_otp(
                     mailbox,

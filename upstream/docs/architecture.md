@@ -85,7 +85,7 @@ cycles retired in 2026-11).
 
 Each frozen edge also carries a reason, derived by rule: `cycle` (one of the
 documented pairs above), `startup` (the CLI/command seam, or a heavy optional
-stack such as `playwright` / `curl_cffi` / `camoufox`), `provider` (a
+stack such as `playwright` / `curl_cffi` / `camoucat`), `provider` (a
 provider/browser subsystem), `test-seam` (a path that exists only so tests can
 redirect the store — currently none) and `deferred` (a sibling imported late to
 keep the module graph acyclic or the import light). Authoritative live counts
@@ -209,13 +209,13 @@ above.
 <!-- ratchet-numbers:begin architecture -->
 | Measure | Value |
 | --- | --- |
-| Module-level cross-directory edges | 579 |
-| Directory pairs | 126 |
-| Mutual pairs / minority-direction edges | 7 / 19 |
-| Delayed cross-directory edges | 306 |
-| Delayed imports in the package | 446 (baseline 446) |
-| Functions at or above 150 lines | 26 (frozen, `scripts/function_length_ratchet.py`) |
-| Claimed tracked `sms_tool` modules | 310 of 310 (0 unclaimed, 38 directory-map groups) |
+| Module-level cross-directory edges | 627 |
+| Directory pairs | 129 |
+| Mutual pairs / minority-direction edges | 6 / 11 |
+| Delayed cross-directory edges | 317 |
+| Delayed imports in the package | 455 (baseline 455) |
+| Functions at or above 150 lines | 16 (frozen, `scripts/function_length_ratchet.py`) |
+| Claimed tracked `sms_tool` modules | 342 of 342 (0 unclaimed, 38 directory-map groups) |
 <!-- ratchet-numbers:end architecture -->
 
 `tests/config/test_pilens_scope_config.py` pins the scope and the formatting
@@ -242,7 +242,7 @@ more file" adds no edge on day one, only a place where the next edge can be born
 so a new root module needs a decision recorded here before the baseline grows.
 
 **2026-12-02 — Mutual-pair decoupling (10 → 7), canonical `load_native_module` imports, single-source `CURRENCY_MAP`, and `rust/`/`native/` doc-scan coverage.**
-Routed all 27 transitive/attribute `load_native_module` piggyback imports directly to `sms_tool/kernel/native_loader.py` (dropping the unused re-export shells in `observability/diagnostics.py` and `registration/batch_helpers.py`). Downshifted shared `PaymentResult` / 30-market `BILLING_REGIONS` + `EXTRA_MARKET_PROFILES` + `MARKET_CURRENCY_MAP` into `kernel/payment_contract.py`, pure `classify_edge_response` / `edge_challenge_verdict` into `kernel/error_classification.py`, and read-only `mailbox_registration_status` / `read_retry_guard_dead_end_emails` into `kernel/account_terminal.py`, breaking three mutual directory pairs (`sms_tool <-> payment`, `proxy <-> transport`, `desktop <-> registration`; mutual pairs 10 → 7, minority edges 22 → 19, ordered pairs 128 → 126, non-payment importers 7 → 6, broad-except budget 665 → 661) and unifying `payment/wire.py::CURRENCY_MAP` with `protocol_codec.BILLING_REGIONS` and `checkout_contract.COUNTRY_BROWSER_PROFILES`. Extended `scripts/docs_consistency_scan.py` to police `rust/` and `native/` (including `.rs` paths), added `docs/specs/README.md`, and cleared drifted prose in `docs/directory-map.md`, `docs/current/ui-architecture.md`, and `sms_tool/payment/protocol_codec.py`.
+Routed all 27 transitive/attribute `load_native_module` piggyback imports directly to `sms_tool/kernel/native_loader.py` (dropping the unused re-export shells in `observability/diagnostics.py` and `registration/batch_helpers.py`). Downshifted shared `PaymentResult` / 30-market `BILLING_REGIONS` + `EXTRA_MARKET_PROFILES` + `MARKET_CURRENCY_MAP` into `kernel/payment_contract.py`, pure `classify_edge_response` / `edge_challenge_verdict` into `kernel/error_classification.py`, and read-only `mailbox_registration_status` / `read_retry_guard_dead_end_emails` into `kernel/account_terminal.py`, breaking three mutual directory pairs (`sms_tool <-> payment`, `proxy <-> transport`, `desktop <-> registration`; mutual pairs 10 → 7, minority edges 22 → 19, ordered pairs 128 → 126, non-payment importers 7 → 6, broad-except budget 665 → 661) and unifying `payment/wire.py::CURRENCY_MAP` with `protocol_codec.BILLING_REGIONS` and `checkout_contract.COUNTRY_BROWSER_PROFILES`. Extended `scripts/docs_consistency_scan.py` to police `rust/` and `native/` (including `.rs` paths), added `docs/specs/README.md`, and cleared drifted prose in `docs/directory-map.md`, `docs/current/ui-architecture.md`, and `sms_tool/payment/protocol_codec/`.
 
 **2026-12-02 — Kernel vocabulary downshifts, retired payment compat shells, shared `sms-py-common`, and Wave 19–20 PyO3 migrations.**
 Moved the cross-layer promotion-state, payment-catalog/method-config, and terminal-account vocabularies into Layer-5 `sms_tool/kernel/{promotion_states,payment_contract,account_terminal}.py` and retired the transitional `payment/promotion_states.py` and `payment/method_config.py` re-export shells, breaking three mutual directory pairs (`payment <-> store`, `desktop <-> mailbox`, `desktop <-> phone`; mutual pairs 13 → 10, minority edges 25 → 22, delayed cross-directory edges 310 → 302). Consolidated duplicated PyO3 support helpers (`js`, `pyconv`, `pyerr`, `pynum`) from all five domain crates into workspace crate `rust/sms-py-common/` and landed Waves 19–20 (5 crates · 82 units · 160 functions · 26,446 recorded cases · 0 `unsafe`), alongside protocol registration optimizations (adaptive OTP polling, quarantine TTL pruning, checkpoint resume) and WPF 60 FPS GPU-transform sidebar/interaction hardening.
@@ -275,7 +275,7 @@ modules at the `sms_tool/` root were relocated into domain subpackages
 `sms_tool/phone/` for SMS provider clients and registry, `sms_tool/registration/`
 for batch runner/OTP strategy/account creation/Sentinel tokens,
 `sms_tool/payment/` for checkout contract/regional adapters/promotion states,
-`sms_tool/importers/agent_identity.py` and `sms_tool/mailbox/mail_otp.py`). Only
+`sms_tool/importers/agent_identity.py` and `sms_tool/mailbox_vocab/mail_otp.py`). Only
 11 top-level entrypoints and cross-lane shared primitives remain at the root:
 `__init__.py`, `__main__.py`, `cli.py`, `config_usage.py`, `doctor.py`,
 `account_seed.py`, `batch_circuit_breaker.py`, `storage.py`,

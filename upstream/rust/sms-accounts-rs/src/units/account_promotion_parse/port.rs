@@ -37,6 +37,7 @@ fn py_str_or_empty(v: Option<&Value>) -> String {
     if !py_truthy(v) {
         return String::new();
     }
+    // INFALLIBLE: py_truthy(Some(v)) is true here, so the option cannot be None
     match v.expect("truthy value") {
         Value::Bool(true) => "True".to_string(),
         Value::String(s) => s.clone(),
@@ -133,7 +134,19 @@ pub fn extract_personal_account_id(
     fallback_account_id: Option<String>,
 ) -> Result<String, String> {
     let Value::Object(map) = accounts else {
-        return Err("TypeError: accounts must be a dict".to_string());
+        // Python's fallback iterates ``accounts.items()`` and raises
+        // AttributeError for any non-mapping; mirror the class and message so
+        // recorded parity holds for non-dict inputs too.
+        let ty = match &accounts {
+            Value::Null => "NoneType",
+            Value::Bool(_) => "bool",
+            Value::String(_) => "str",
+            Value::Array(_) => "list",
+            Value::Number(n) if n.is_f64() && n.as_i64().is_none() && n.as_u64().is_none() => "float",
+            Value::Number(_) => "int",
+            Value::Object(_) => unreachable!(),
+        };
+        return Err(format!("AttributeError: '{ty}' object has no attribute 'items'"));
     };
     Ok(extract_personal_account_id_map(
         &map,
@@ -173,7 +186,9 @@ pub fn parse_accounts_check(body: Value, account_id: Option<String>) -> Result<V
         Some(Value::Object(m)) => m,
         Some(_) => return Err("TypeError: item.entitlement must be a dict or None".to_string()),
     };
-    let promo_opt = item.get("eligible_promo_campaigns").and_then(Value::as_object);
+    let promo_opt = item
+        .get("eligible_promo_campaigns")
+        .and_then(Value::as_object);
     let plus_campaign_val = promo_opt.and_then(|p| p.get("plus"));
     let plus_campaign = match plus_campaign_val {
         None | Some(Value::Null) => None,
@@ -206,9 +221,7 @@ pub fn parse_accounts_check(body: Value, account_id: Option<String>) -> Result<V
     let plus_trial_eligible = is_free && py_truthy(plus_campaign_val);
 
     let mut promo_campaigns = Map::new();
-    if is_free
-        && let Some(promo_map) = promo_opt
-    {
+    if is_free && let Some(promo_map) = promo_opt {
         for (k, v) in promo_map {
             if v.is_object() {
                 promo_campaigns.insert(k.clone(), v.clone());
@@ -239,7 +252,10 @@ pub fn parse_accounts_check(body: Value, account_id: Option<String>) -> Result<V
 
     let mut out = Map::new();
     out.insert("ok".into(), Value::Bool(true));
-    out.insert("personal_account_id".into(), Value::String(personal_account_id));
+    out.insert(
+        "personal_account_id".into(),
+        Value::String(personal_account_id),
+    );
     out.insert("current_plan_type".into(), Value::String(plan_type));
     out.insert("subscription_plan".into(), Value::String(subscription_plan));
     out.insert("has_active_subscription".into(), Value::Bool(has_active));
@@ -249,9 +265,15 @@ pub fn parse_accounts_check(body: Value, account_id: Option<String>) -> Result<V
     );
     out.insert(
         "expires_at".into(),
-        entitlement.get("expires_at").cloned().unwrap_or(Value::Null),
+        entitlement
+            .get("expires_at")
+            .cloned()
+            .unwrap_or(Value::Null),
     );
-    out.insert("plus_trial_eligible".into(), Value::Bool(plus_trial_eligible));
+    out.insert(
+        "plus_trial_eligible".into(),
+        Value::Bool(plus_trial_eligible),
+    );
     out.insert(
         "plus_trial_campaign_id".into(),
         plus_campaign

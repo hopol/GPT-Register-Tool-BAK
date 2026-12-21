@@ -91,7 +91,16 @@ pub fn extract_asn_map(data: &Map<String, Value>) -> String {
 
 pub fn extract_asn(data: Value) -> Result<String, String> {
     let Value::Object(map) = data else {
-        return Err("TypeError: data must be a mapping".to_string());
+        let ty = match &data {
+            Value::Null => "NoneType",
+            Value::Bool(_) => "bool",
+            Value::String(_) => "str",
+            Value::Array(_) => "list",
+            Value::Number(n) if n.is_f64() && n.as_i64().is_none() && n.as_u64().is_none() => "float",
+            Value::Number(_) => "int",
+            Value::Object(_) => unreachable!(),
+        };
+        return Err(format!("AttributeError: '{ty}' object has no attribute 'get'"));
     };
     Ok(extract_asn_map(&map))
 }
@@ -161,8 +170,7 @@ pub fn normalize_geo_fields(data: Value) -> Result<Option<NormalizedGeoFields>, 
     let conn = map.get("connection").and_then(Value::as_object);
     let org_val = py_or(&[map.get("org"), map.get("isp")])
         .or_else(|| conn.and_then(|c| py_or(&[c.get("org")])));
-    let isp_val =
-        py_or(&[map.get("isp")]).or_else(|| conn.and_then(|c| py_or(&[c.get("isp")])));
+    let isp_val = py_or(&[map.get("isp")]).or_else(|| conn.and_then(|c| py_or(&[c.get("isp")])));
 
     let mut blocks: Vec<&Map<String, Value>> = Vec::with_capacity(3);
     if let Some(p) = map.get("privacy").and_then(Value::as_object) {

@@ -92,6 +92,20 @@ It has never carried a challenge payload, and calling it after a bare `2xx`
 `send` acknowledgement dispatches a second code for the same transaction — stop
 on the acknowledgement instead.
 
+The **signup-lane resend** (`registration/otp_strategy.py::send_registration_email_otp`,
+the `otp_poll.resend` callback of `wait_email_otp`) follows the reference
+implementation (`turb-gpt-free-register` `resend_registration_otp`): it re-arms
+the live challenge with `POST {auth_base}/api/accounts/email-otp/resend` first,
+falls back to `POST {auth_base}/api/accounts/passwordless/send-otp` only when
+that is rejected (`400`/`404`/`405`/`409`, or a `2xx` whose JSON body reports
+`success: false` / `error`), and re-establishes the verification page with the
+same GET navigation as the first send only after both are rejected.  Re-posting
+`email-otp/send` over the live challenge is the 2026-12-19 failure: resend 200
+→ `email-otp/validate` 409 `invalid_state` → `password_claimed_unfinished`
+(`dead_end`, the paid address is burned).  After any resend,
+`otp_stages._resend_email_otp` re-reads the transaction dump so `otp_send_dump`
+(the timeout-attribution input) reflects the transaction the resend left behind.
+
 ## Existing-login lane phases
 
 1. `_existing_login_signin` mints a CSRF token on the session that will post
@@ -163,8 +177,8 @@ Registration flows registered there are `username_password_create`
 Registered there are both checkout flows, and they are
 **not** interchangeable:
 
-- **Checkout create** mints `chatgpt_checkout` — `CHECKOUT_SENTINEL_FLOW` at `sms_tool/sentinel/client.py:63`, issued by `issue_checkout_sentinel` at `sms_tool/sentinel/client.py:835`.
-- **Checkout approve** mints `checkout_session_approval` — `PPLinkExtractor._fresh_approval_sentinel` mints it at `sms_tool/paypal/extract.py:286` (the retired UPI approve lane previously used the same flow).
+- **Checkout create** mints `chatgpt_checkout` — `CHECKOUT_SENTINEL_FLOW` at `sms_tool/sentinel/client.py:63`, issued by `issue_checkout_sentinel` at `sms_tool/sentinel/client.py:836`.
+- **Checkout approve** mints `checkout_session_approval` — `PPLinkExtractor._fresh_approval_sentinel` (delegate in `sms_tool/paypal/extract.py:239`) mints it in `sms_tool/paypal/extract_proxy.py:71` (the retired UPI approve lane previously used the same flow).
 
   🔴 **How to write a guardable pointer here** — two rules, both learned the hard
   way by watching this pair drift by 13 lines when an unrelated `paypal/extract.py`
@@ -233,7 +247,7 @@ that from the retained data, and the reason is worth keeping:
 
 | Source | Result |
 | --- | --- |
-| Source code | Conclusive for the **fact**: 6 of 7 call approve with no Sentinel (`direct_card` never calls approve). UPI and PayPal do mint `checkout_session_approval` (`sms_tool/paypal/extract.py:537`) |
+| Source code | Conclusive for the **fact**: 6 of 7 call approve with no Sentinel (`direct_card` never calls approve). UPI and PayPal do mint `checkout_session_approval` (`sms_tool/paypal/extract_proxy.py:77`) |
 | 391 retained `runtime/logs/processes/*/backend_stdout.jsonl` | The extractor approve **failure path never fired**: `approve 未通过`, `approve_http_`, `approve 失败`, `approve_result_blocked` = **0 occurrences**. Says nothing about whether a token would have been needed, because success is not logged |
 | Same logs, in-process side | The mint is exercised and healthy: **65** `checkout_session_approval Sentinel ready (bridge …)` lines and **0** `Sentinel unavailable` — but all 125 `Sentinel ready` lines are UPI's bridge form, so this is **UPI-only** evidence; PayPal's `_fresh_approval_sentinel` success line appears **0** times, so that rail did not reach approve in the window |
 | Extractor `dumps/` (`ideal/dumps`, `twint/dumps`) | **Empty** — the `approve` dump is written with `force=True`, so it existed, but it was purged |
@@ -524,6 +538,18 @@ delta 0.0333 is inside the pre-registered 0.05, so `compare` returns
 the switch buys nothing and stays off. Note what this did **not** test -- the
 `otp_validate_sentinel` default (`false`, no pair at all) is unchanged.
 
+## Batch password setting (补设, `--set-password`)
+
+`--set-password`（WPF 侧栏/右键「批量设置密码」）通过邮箱验证码为账号批量设置或重置密码。
+账号先试探 `POST /api/accounts/password/send-otp`（body `{}`）：200 走已有密码的重置路径
+（`authorize/continue` → `/log-in/password?auth_page=...` → `password/send-otp {}` →
+邮箱验证码 → `password/reset`）；400 走真·无密码的新增路径（`GET /oauth/authorize` 带
+`post_login_add_password=true` → `/email-verification` → `email-otp/send` →
+邮箱验证码 → `password/add`）。有 2FA 的账号在验证码通过后用本地 `totp_secret` 完成
+`mfa_challenge`；成功后把新密码写入 `accounts.password` 与 session JSON。`--set-password-force`
+才会处理已有本地密码的账号，默认跳过它们。Sentinel flow 为 `password_reset`
+（`sms_tool/sentinel/client.py`）。
+
 ## Reference lane (default off)
 
 `registration.reference_lane` (default `false`, `sms_tool/registration/reference_lane.py`)
@@ -543,11 +569,15 @@ and turns on the existing toggles it needs (`registration_reference_lane.LANE_FL
 configs list every toggle explicitly. Markers: `Reference lane: pre-signin bootstrap`,
 `Anonymous bootstrap: statuses=...`, `Auth providers: status=...`.
 
-On this lane a `passwordless_email_otp_send_pending` flag left in the post-send
+On the reference lane **and the password lane**, a
+`passwordless_email_otp_send_pending` flag left in the post-send
 `client_auth_session` dump does **not** abort the run (`email_otp_send_stuck` is kept
-for the other lanes): the reference never reads it, and in the 2026-10-12 lane5 run
-all three runs stopped by it had a verification mail in the mailbox. Marker:
-`Email OTP send still shows pending; reference lane polls the mailbox anyway`.
+for the passwordless lane): the reference never reads it, and in the 2026-10-12
+lane5 run all three runs stopped by it had a verification mail in the mailbox.
+The password lane is included because `user/register` has already accepted the
+password there, so stopping before the mailbox poll spends the address for no
+reason. Marker: `Email OTP send still shows pending; reference lane polls the
+mailbox anyway` / `... password lane polls the mailbox anyway`.
 
 Sentinel is on SDK `20260810913b`. That SDK no longer folds the session-observer
 output into `token()`; the runner calls `sessionObserverToken(flow)` and emits it as
@@ -647,7 +677,7 @@ sync (`sms_tool/transport/auth_headers.py`, `sms_tool/transport/fingerprint_pool
 | `x-openai-document-navigation-id` | one page-level value | sent on `passwordless/send-otp`, `email-otp/validate` and `create_account` |
 | `x-access-flow-invocation-id` | one value **per request** | the three auth POSTs differ; the run-level value in `base_headers` is overridden |
 
-The profile matrix now reaches `chrome152` (curl_cffi 0.17.0, 2026-11-19):
+The profile matrix now reaches `chrome154` (curl_cffi 0.17.1, 2026-12-17, macOS-only preset):
 `chrome151`/`chrome152` are the Windows editions and `chrome150` is the macOS
 build upstream actually ships under that name (UA `Macintosh`, hints `"macOS"`),
 which is why it is the one Chrome entry whose platform class is not Windows. The

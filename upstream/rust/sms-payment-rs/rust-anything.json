@@ -55,13 +55,13 @@
           "params": [
             {
               "name": "results",
-              "ts_type": "unknown[]",
+              "ts_type": "Record<string, unknown>[]",
               "optional": false,
               "rest": false
             },
             {
               "name": "requested",
-              "ts_type": "number",
+              "ts_type": "int",
               "optional": false,
               "rest": false
             }
@@ -79,13 +79,13 @@
           "params": [
             {
               "name": "results",
-              "ts_type": "unknown[]",
+              "ts_type": "Record<string, unknown>[]",
               "optional": false,
               "rest": false
             },
             {
               "name": "cells",
-              "ts_type": "unknown[]",
+              "ts_type": "Record<string, unknown>[]",
               "optional": false,
               "rest": false
             }
@@ -111,7 +111,8 @@
               "name": "key",
               "ts_type": "string",
               "optional": true,
-              "rest": false
+              "rest": false,
+              "default": "''"
             }
           ],
           "returns": "unknown",
@@ -126,7 +127,7 @@
       "name": "capability-browser-parse-rs",
       "module": "sms_payment_rs.capability_browser_parse",
       "unit": "sms_tool/payment/capability_browser.py",
-      "cases": 99,
+      "cases": 172,
       "speedup": "2.6×",
       "exports": [
         {
@@ -153,7 +154,7 @@
       "name": "checkout-contract-parse-rs",
       "module": "sms_payment_rs.checkout_contract_parse",
       "unit": "sms_tool/payment/checkout_contract.py",
-      "cases": 3,
+      "cases": 181,
       "speedup": "7.5×",
       "exports": [
         {
@@ -172,7 +173,8 @@
               "ts_type": "string",
               "optional": true,
               "rest": false,
-              "default": "\"\""
+              "keyword_only": true,
+              "default": "''"
             }
           ],
           "returns": "unknown",
@@ -187,7 +189,7 @@
       "name": "extract-server-parse-rs",
       "module": "sms_payment_rs.extract_server_parse",
       "unit": "sms_tool/pay_link/extract_server.py",
-      "cases": 222,
+      "cases": 225,
       "speedup": "6.3×",
       "exports": [
         {
@@ -224,14 +226,16 @@
               "ts_type": "string",
               "optional": true,
               "rest": false,
-              "default": "\"\""
+              "keyword_only": true,
+              "default": "''"
             },
             {
               "name": "access_token",
               "ts_type": "string",
               "optional": true,
               "rest": false,
-              "default": "\"\""
+              "keyword_only": true,
+              "default": "''"
             }
           ],
           "returns": "string",
@@ -253,7 +257,7 @@
             },
             {
               "name": "status_code",
-              "ts_type": "number",
+              "ts_type": "int",
               "optional": false,
               "rest": false
             },
@@ -267,13 +271,15 @@
               "name": "cdk",
               "ts_type": "string",
               "optional": false,
-              "rest": false
+              "rest": false,
+              "keyword_only": true
             },
             {
               "name": "access_token",
               "ts_type": "string",
               "optional": false,
-              "rest": false
+              "rest": false,
+              "keyword_only": true
             }
           ],
           "returns": "Record<string, unknown>",
@@ -288,7 +294,7 @@
       "name": "pay-link-normalize-rs",
       "module": "sms_payment_rs.pay_link_normalize",
       "unit": "sms_tool/pay_link/normalize.py",
-      "cases": 84,
+      "cases": 166,
       "speedup": "2.0×",
       "exports": [
         {
@@ -343,7 +349,7 @@
           "params": [
             {
               "name": "text",
-              "ts_type": "string",
+              "ts_type": "string | null",
               "optional": false,
               "rest": false
             }
@@ -370,7 +376,7 @@
           "params": [
             {
               "name": "html",
-              "ts_type": "unknown",
+              "ts_type": "string",
               "optional": false,
               "rest": false
             }
@@ -394,9 +400,10 @@
             },
             {
               "name": "limit",
-              "ts_type": "number",
+              "ts_type": "int",
               "optional": true,
-              "rest": false
+              "rest": false,
+              "default": "180"
             }
           ],
           "returns": "string",
@@ -448,7 +455,7 @@
           "params": [
             {
               "name": "email",
-              "ts_type": "string",
+              "ts_type": "string | null",
               "optional": false,
               "rest": false
             }
@@ -475,13 +482,13 @@
           "params": [
             {
               "name": "actual",
-              "ts_type": "string",
+              "ts_type": "string | null",
               "optional": false,
               "rest": false
             },
             {
               "name": "expected",
-              "ts_type": "string",
+              "ts_type": "string | null",
               "optional": false,
               "rest": false
             }
@@ -507,8 +514,8 @@
           "line": 117,
           "params": [
             {
-              "name": "err_text",
-              "ts_type": "string",
+              "name": "error",
+              "ts_type": "string | null",
               "optional": false,
               "rest": false
             }
@@ -529,87 +536,6 @@
               "ts_type": "string",
               "optional": false,
               "rest": false
-            }
-          ],
-          "returns": "string[]",
-          "is_async": false,
-          "is_generator": false,
-          "type_params": [],
-          "uses_instanceof": false
-        }
-      ]
-    },
-    {
-      "name": "paypal-proxy-rank-rs",
-      "module": "sms_payment_rs.paypal_proxy_rank",
-      "unit": "sms_tool/proxy/stage_health.py",
-      "cases": 142,
-      "speedup": "1.6×",
-      "exports": [
-        {
-          "name": "rank_stage_proxies_json",
-          "file": "sms_tool/proxy/stage_health.py",
-          "line": 392,
-          "params": [
-            {
-              "name": "state_json",
-              "ts_type": "string",
-              "optional": false,
-              "rest": false
-            },
-            {
-              "name": "stage",
-              "ts_type": "string",
-              "optional": false,
-              "rest": false
-            },
-            {
-              "name": "proxies",
-              "ts_type": "string[]",
-              "optional": false,
-              "rest": false
-            },
-            {
-              "name": "country",
-              "ts_type": "string",
-              "optional": true,
-              "rest": false,
-              "default": "\"\""
-            },
-            {
-              "name": "checkout_proxy",
-              "ts_type": "string",
-              "optional": true,
-              "rest": false,
-              "default": "\"\""
-            },
-            {
-              "name": "now",
-              "ts_type": "int",
-              "optional": true,
-              "rest": false,
-              "default": "0"
-            },
-            {
-              "name": "fail_skip_after",
-              "ts_type": "int",
-              "optional": true,
-              "rest": false,
-              "default": "2"
-            },
-            {
-              "name": "fail_cooldown_seconds",
-              "ts_type": "int",
-              "optional": true,
-              "rest": false,
-              "default": "180"
-            },
-            {
-              "name": "zero_cache_ttl_seconds",
-              "ts_type": "int",
-              "optional": true,
-              "rest": false,
-              "default": "1800"
             }
           ],
           "returns": "string[]",
@@ -799,7 +725,7 @@
           "params": [
             {
               "name": "template",
-              "ts_type": "unknown",
+              "ts_type": "string",
               "optional": false,
               "rest": false
             }
@@ -817,13 +743,13 @@
           "params": [
             {
               "name": "template",
-              "ts_type": "unknown",
+              "ts_type": "string",
               "optional": false,
               "rest": false
             },
             {
               "name": "country",
-              "ts_type": "unknown",
+              "ts_type": "string",
               "optional": false,
               "rest": false
             }
@@ -841,7 +767,7 @@
           "params": [
             {
               "name": "url",
-              "ts_type": "unknown",
+              "ts_type": "string",
               "optional": false,
               "rest": false
             }
@@ -857,30 +783,30 @@
     {
       "name": "protocol-payment-rs",
       "module": "sms_payment_rs.protocol_payment",
-      "unit": "sms_tool/payment/protocol_codec.py",
-      "cases": 820,
+      "unit": "sms_tool/payment/protocol_codec/__init__.py",
+      "cases": 824,
       "speedup": "9.4×",
       "exports": [
         {
           "name": "encode_rv_timestamp",
-          "file": "sms_tool/payment/protocol_codec.py",
-          "line": 86,
+          "file": "sms_tool/payment/protocol_codec/js_codec.py",
+          "line": 72,
           "params": [
             {
               "name": "rv_ts",
-              "ts_type": "unknown",
+              "ts_type": "string",
               "optional": false,
               "rest": false
             },
             {
               "name": "rv",
-              "ts_type": "unknown",
+              "ts_type": "string",
               "optional": false,
               "rest": false
             },
             {
               "name": "sv",
-              "ts_type": "unknown",
+              "ts_type": "string",
               "optional": false,
               "rest": false
             }
@@ -893,12 +819,12 @@
         },
         {
           "name": "_decode_rv_timestamp_dict",
-          "file": "sms_tool/payment/protocol_codec.py",
-          "line": 106,
+          "file": "sms_tool/payment/protocol_codec/js_codec.py",
+          "line": 92,
           "params": [
             {
               "name": "value",
-              "ts_type": "unknown",
+              "ts_type": "string | null",
               "optional": false,
               "rest": false
             }
@@ -911,12 +837,12 @@
         },
         {
           "name": "_extract_rv_build_fields_dict",
-          "file": "sms_tool/payment/protocol_codec.py",
-          "line": 218,
+          "file": "sms_tool/payment/protocol_codec/js_codec.py",
+          "line": 204,
           "params": [
             {
               "name": "text",
-              "ts_type": "unknown",
+              "ts_type": "string | null",
               "optional": false,
               "rest": false
             }
@@ -929,12 +855,12 @@
         },
         {
           "name": "rv_timestamp_from_script",
-          "file": "sms_tool/payment/protocol_codec.py",
-          "line": 259,
+          "file": "sms_tool/payment/protocol_codec/js_codec.py",
+          "line": 245,
           "params": [
             {
               "name": "text",
-              "ts_type": "unknown",
+              "ts_type": "string",
               "optional": false,
               "rest": false
             }
@@ -947,8 +873,8 @@
         },
         {
           "name": "_quote_from_payload_str",
-          "file": "sms_tool/payment/protocol_codec.py",
-          "line": 494,
+          "file": "sms_tool/payment/protocol_codec/money.py",
+          "line": 242,
           "params": [
             {
               "name": "payload",
@@ -958,9 +884,10 @@
             },
             {
               "name": "default_currency",
-              "ts_type": "unknown",
+              "ts_type": "string",
               "optional": true,
-              "rest": false
+              "rest": false,
+              "default": "''"
             }
           ],
           "returns": "[string | null, string]",
@@ -971,12 +898,12 @@
         },
         {
           "name": "normalize_card",
-          "file": "sms_tool/payment/protocol_codec.py",
-          "line": 564,
+          "file": "sms_tool/payment/protocol_codec/card.py",
+          "line": 15,
           "params": [
             {
               "name": "card",
-              "ts_type": "Record<string, unknown>",
+              "ts_type": "Record<string, unknown> | null",
               "optional": false,
               "rest": false
             }
@@ -989,14 +916,22 @@
         },
         {
           "name": "payment_intent_from_confirm",
-          "file": "sms_tool/payment/protocol_codec.py",
-          "line": 825,
+          "file": "sms_tool/payment/protocol_codec/checkout.py",
+          "line": 128,
           "params": [
             {
               "name": "payload",
               "ts_type": "Record<string, unknown>",
               "optional": false,
               "rest": false
+            },
+            {
+              "name": "raw_json",
+              "ts_type": "boolean",
+              "optional": true,
+              "rest": false,
+              "keyword_only": true,
+              "default": "False"
             }
           ],
           "returns": "[string, string, string]",
@@ -1007,14 +942,22 @@
         },
         {
           "name": "project_elements_context",
-          "file": "sms_tool/payment/protocol_codec.py",
-          "line": 1050,
+          "file": "sms_tool/payment/protocol_codec/elements.py",
+          "line": 28,
           "params": [
             {
               "name": "payload",
               "ts_type": "unknown",
               "optional": false,
               "rest": false
+            },
+            {
+              "name": "raw_json",
+              "ts_type": "boolean",
+              "optional": true,
+              "rest": false,
+              "keyword_only": true,
+              "default": "False"
             }
           ],
           "returns": "Record<string, unknown>",
@@ -1039,7 +982,7 @@
           "params": [
             {
               "name": "proxy",
-              "ts_type": "string | undefined",
+              "ts_type": "string | null",
               "optional": false,
               "rest": false
             }
@@ -1084,7 +1027,7 @@
           "params": [
             {
               "name": "value",
-              "ts_type": "string",
+              "ts_type": "string | null",
               "optional": false,
               "rest": false
             }
@@ -1135,9 +1078,10 @@
             },
             {
               "name": "method",
-              "ts_type": "unknown",
+              "ts_type": "string",
               "optional": true,
-              "rest": false
+              "rest": false,
+              "default": "''"
             }
           ],
           "returns": "string",

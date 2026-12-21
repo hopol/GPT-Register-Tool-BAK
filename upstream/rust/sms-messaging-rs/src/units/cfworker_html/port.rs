@@ -14,12 +14,16 @@ use crate::units::mail_otp::port::civil_from_days;
 
 fn otp_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(^|[^0-9])([0-9]{6})([^0-9]|$)").expect("valid regex"))
+    RE.get_or_init(|| {
+        // INFALLIBLE: static literal regex; compilation cannot fail
+        Regex::new(r"(^|[^0-9])([0-9]{6})([^0-9]|$)").expect("valid regex")
+    })
 }
 
 fn email_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
+        // INFALLIBLE: static literal regex; compilation cannot fail
         Regex::new(r"(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}").expect("valid regex")
     })
 }
@@ -27,6 +31,7 @@ fn email_re() -> &'static Regex {
 fn email_full_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
+        // INFALLIBLE: static literal regex; compilation cannot fail
         Regex::new(r"(?i)^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$").expect("valid regex")
     })
 }
@@ -34,6 +39,7 @@ fn email_full_re() -> &'static Regex {
 fn html_detect_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
+        // INFALLIBLE: static literal regex; compilation cannot fail
         Regex::new(r"(?is)<(?:html|body|div|table|p|span|strong|title|br)\b").expect("valid regex")
     })
 }
@@ -41,13 +47,17 @@ fn html_detect_re() -> &'static Regex {
 fn simple_selector_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
+        // INFALLIBLE: static literal regex; compilation cannot fail
         Regex::new(r"(?i)^(?:[#.]?[a-z][\w-]*)(?:\s*,\s*[#.]?[a-z][\w-]*)*$").expect("valid regex")
     })
 }
 
 fn at_media_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^@media\b").expect("valid regex"))
+    RE.get_or_init(|| {
+        // INFALLIBLE: static literal regex; compilation cannot fail
+        Regex::new(r"(?i)^@media\b").expect("valid regex")
+    })
 }
 
 #[inline]
@@ -267,9 +277,7 @@ fn readable_html_parse(input: &str) -> String {
                 i = j + 1;
                 continue;
             } else {
-                if skip_depth == 0 {
-                    out.push_str(&html_unescape(&input[i..]));
-                }
+                // An unterminated start tag is incomplete input Python's HTMLParser drops.
                 break;
             }
         }
@@ -499,7 +507,14 @@ fn message_recipients(msg: &Value) -> Vec<String> {
         return Vec::new();
     };
     let mut values = Vec::new();
-    for key in ["to_address", "recipient", "mailbox", "email", "address", "to"] {
+    for key in [
+        "to_address",
+        "recipient",
+        "mailbox",
+        "email",
+        "address",
+        "to",
+    ] {
         if let Some(v) = map.get(key) {
             emails_from_value(v, &mut values);
         }
@@ -610,9 +625,12 @@ fn take_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn message_body_text(map: &Map<String, Value>) -> Result<Option<String>, String> {
-    let raw_body = first_val(map, &["body", "raw_text", "text", "content", "html", "raw_html"])
-        .map(py_str_or_empty)
-        .unwrap_or_default();
+    let raw_body = first_val(
+        map,
+        &["body", "raw_text", "text", "content", "html", "raw_html"],
+    )
+    .map(py_str_or_empty)
+    .unwrap_or_default();
     let Some(decoded_body) = decode_rfc822_body(raw_body.clone())? else {
         return Ok(None);
     };
@@ -728,7 +746,13 @@ pub fn _normalize_cfworker_messages(
         let from_address = sender_of(map);
         let received_val = first_val(
             map,
-            &["receivedDateTime", "received_at", "created_at", "date", "timestamp"],
+            &[
+                "receivedDateTime",
+                "received_at",
+                "created_at",
+                "date",
+                "timestamp",
+            ],
         );
         let Some(received_datetime) = format_received_time(received_val) else {
             return Ok(None);

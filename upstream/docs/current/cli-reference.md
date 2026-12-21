@@ -56,6 +56,7 @@ are omitted.
 | `--email-refresh-token` | value | Mailbox refresh token |
 | `--export-codex-json` | — | Export paid account session as Codex JSON |
 | `--extract-payment-link` | — | Extract a protocol payment link through the unified manager |
+| `--extract-server-quota` | — | Query remaining CDK quota from the external paylink server (GET /api/cdk) and print JSON |
 | `--generate-ba-link` | — | Generate PayPal BA link directly from Access Token |
 | `--generate-upi-qr` | — | Generate India UPI hosted payment link and QR directly from Access Token |
 | `--gmail-send` | — | Send mail through a configured/selected Gmail mailbox |
@@ -143,7 +144,7 @@ are omitted.
 | `--register-and-import` | — | Register new account(s), then import only the successful registrations into CPA/SUB2API |
 | `--registration-at-only` | — | Compatibility flag; protocol registration is AT-only by default |
 | `--registration-batch-id` | value | Stable registration cohort ID stored with active accounts and audit rows |
-| `--registration-driver` | choices: `camoufox`, `cloak`, `playwright`, `protocol`, `roxy` | Registration driver (default: protocol) |
+| `--registration-driver` | choices: `camoucat`, `cloak`, `playwright`, `protocol`, `roxy` | Registration driver (default: protocol) |
 | `--registration-mode` | choices: `passwordless`, `password`, `har`, `legacy` | Registration auth mode: passwordless/HAR login_or_signup (default) or legacy password |
 | `--remail-email-suffix` | value | ReMail mailbox domain suffix |
 | `--remail-project-id` | value | ReMail project ID |
@@ -153,8 +154,14 @@ are omitted.
 | `--require-ba-token` | — | Require a PayPal BA approve URL/token; fail instead of returning hosted fallback |
 | `--scan-deep-probe` | — | Allow --one-click-scan to run OAuth/email-OTP deep probing; default is AT probe-only |
 | `--scan-relogin-mode` | choices: `auto`, `web_session`, `codex_oauth` | Relogin mode for --one-click-scan --quota-auto-relogin; auto tries RT, web session, protocol email-OTP, then Codex OAuth |
+| `--seashore-quota` | — | Sign in to the Seashore publisher API with the configured CDK and print quota JSON |
 | `--session-file` | value | Session JSON path for account and payment operations |
 | `--session-token` | value | ChatGPT __Secure-next-auth.session-token for the UPI lane. The Checkout is a same-site action: without the session cookies the access token was issued with it answers 400 unusual activity |
+| `--set-password` | — | Batch set/reset account passwords through the email-OTP protocol |
+| `--set-password-force` | — | Also reset accounts that already have a stored password |
+| `--set-password-otp-timeout` | value | Mailbox OTP polling timeout in seconds for --set-password |
+| `--set-password-timeout` | value | Per-account protocol timeout in seconds for --set-password |
+| `--set-password-workers` | value | Concurrent workers for --set-password (defaults to --workers) |
 | `--skip-team-eligibility-check` | — | Skip read-only team-1-month-free coupon pre-check before creating Team checkout link |
 | `--smailr-domain` | value | Smailr mailbox domain, default smailr.default_domain in config.json |
 | `--smsbower-country` | value | SMSBower country ID for phone registration (default: from config) |

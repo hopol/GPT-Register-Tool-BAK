@@ -146,7 +146,7 @@
         "keep_browser_open": false,
         "start_url": "https://chatgpt.com/auth/login"
       },
-      "camoufox": {
+      "camoucat": {
         "humanize": true,
         "geoip": true,
         "use_proxy": true,
@@ -408,6 +408,16 @@
       "methods": [],
       "pass_proxy": true,
       "verify_tls": true
+    },
+    "seashore_server": {
+      "enabled": false,
+      "api_base": "https://seashore.lol",
+      "cdk": "",
+      "turnstile_token": "",
+      "methods": ["upi"],
+      "timeout_seconds": 30,
+      "wait_seconds": 180,
+      "poll_interval_seconds": 5
     },
     "batch": {
       "method_workers": {
@@ -703,7 +713,7 @@
   },
   "paypal_browser": {
     "enabled": true,
-    "browser_engine": "camoufox",
+    "browser_engine": "camoucat",
     "country": "US",
     "headless": false,
     "manual_human_verification": true,

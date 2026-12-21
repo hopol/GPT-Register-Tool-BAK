@@ -8,6 +8,7 @@ thread-local fingerprint state.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import lru_cache
 
 # Firefox (first) is the primary impersonation. At ChatGPT's edge, Cloudflare
 # challenges Chrome TLS/HTTP2 with HTTP 403 while Firefox passes, so the protocol
@@ -96,8 +97,10 @@ AUTH_FINGERPRINT_PROFILES = {
     # deliberately **no `chrome150` on Windows** -- upstream ships that preset as
     # a *macOS* build (measured: UA `Macintosh`, hints `"macOS"`), so it lives in
     # the macOS group below; `chrome151`/`chrome152` are the Windows editions.
-    # This is the newest major 0.17.0 exposes; bump the table when the library
-    # ships a newer one.
+    #
+    # 2026-12-17 (curl_cffi 0.17.1): `chrome154` is the newest major (and
+    # `DEFAULT_CHROME`), again a *macOS* build -- its UA and hints measure
+    # `Macintosh` / `"macOS"`, so it joins `chrome150` in the macOS group.
     "chrome152": {
         "name": "chrome152",
         "impersonate": "chrome152",
@@ -194,11 +197,24 @@ AUTH_FINGERPRINT_PROFILES = {
         "sec_ch_ua_mobile": "?0",
         "sec_ch_ua_platform": '"Windows"',
     },
-    # ── Chrome on macOS (only place this preset exists upstream) ──────────────
+    # ── Chrome on macOS (only place these presets exist upstream) ──────────────
     #
-    # ``chrome150`` is macOS-only in curl_cffi 0.17.0, so its UA and hints must
-    # say so -- see ``_MACOS_IMPERSONATE`` for the platform class that keeps
-    # navigator.platform / sec-ch-ua-platform in step with it.
+    # ``chrome150`` and ``chrome154`` are macOS-only in curl_cffi 0.17.x, so
+    # their UA and hints must say so -- see ``_MACOS_IMPERSONATE`` for the
+    # platform class that keeps navigator.platform / sec-ch-ua-platform in step
+    # with it.
+    "chrome154": {
+        "name": "chrome154",
+        "impersonate": "chrome154",
+        "user_agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
+        ),
+        "full_version": "154.0.8038.102",
+        "sec_ch_ua": '"Chromium";v="154", "Google Chrome";v="154", "Not A(Brand";v="99"',
+        "sec_ch_ua_mobile": "?0",
+        "sec_ch_ua_platform": '"macOS"',
+    },
     "chrome150": {
         "name": "chrome150",
         "impersonate": "chrome150",
@@ -373,9 +389,10 @@ _VENDOR_BY_FAMILY = {
 #: platform suffix.  ``chrome150`` is the case that matters today: its UA and
 #: ``sec-ch-ua-platform`` say macOS, so classifying it as Windows would put
 #: ``navigator.platform = "Win32"`` in the same proof as a Macintosh UA.
-_MACOS_IMPERSONATE = frozenset({"chrome150", "chrome150_macos", "chrome151_macos", "chrome152_macos"})
+_MACOS_IMPERSONATE = frozenset({"chrome150", "chrome150_macos", "chrome151_macos", "chrome152_macos", "chrome154"})
 
 
+@lru_cache(maxsize=128)
 def _platform_class(impersonate: str) -> str:
     """Map an impersonate token to its platform class (windows/macos/ios)."""
     token = str(impersonate or "").lower()
@@ -390,6 +407,14 @@ def _platform_class(impersonate: str) -> str:
     return "windows"
 
 
+@lru_cache(maxsize=128)
+def _hardware_profile_base(impersonate: str) -> dict[str, object]:
+    cls = _platform_class(impersonate)
+    hw = dict(_HARDWARE_PROFILES.get(cls, _HARDWARE_PROFILES["windows"]))
+    hw["navigator_vendor"] = _VENDOR_BY_FAMILY.get(_browser_family(impersonate), "")
+    return hw
+
+
 def hardware_profile_for_family(impersonate: str) -> dict[str, object]:
     """Return platform-class hardware constants for an impersonate token.
 
@@ -398,10 +423,7 @@ def hardware_profile_for_family(impersonate: str) -> dict[str, object]:
     Windows desktop profile rather than to a half-empty dict, and the returned
     dict always carries every key callers expect.
     """
-    cls = _platform_class(impersonate)
-    hw = dict(_HARDWARE_PROFILES.get(cls, _HARDWARE_PROFILES["windows"]))
-    hw["navigator_vendor"] = _VENDOR_BY_FAMILY.get(_browser_family(impersonate), "")
-    return hw
+    return dict(_hardware_profile_base(str(impersonate or "")))
 
 
 # ──────────────────── Per-platform device choice tables ───────────────────────

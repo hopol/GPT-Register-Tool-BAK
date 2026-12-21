@@ -27,11 +27,16 @@
       "sms_tool/commands/payment.py",
       "sms_tool/commands/payment_links.py",
       "sms_tool/commands/registration.py",
+      "sms_tool/commands/registration_at200.py",
+      "sms_tool/commands/registration_contract.py",
+      "sms_tool/commands/registration_persist.py",
+      "sms_tool/commands/registration_promotion.py",
       "sms_tool/commands/accounts.py",
       "sms_tool/commands/email_change.py",
       "sms_tool/commands/mailbox_ops.py",
       "sms_tool/commands/one_click.py",
-      "sms_tool/commands/proxy_admin.py"
+      "sms_tool/commands/proxy_admin.py",
+      "sms_tool/commands/password_set.py"
     ],
     "Mailbox and phone inventory": [
       "sms_tool/providers/mailbox_*.py",
@@ -44,7 +49,8 @@
       "sms_tool/phone/*.py"
     ],
     "Mailbox facades and polling primitives": [
-      "sms_tool/mailbox/*.py"
+      "sms_tool/mailbox/*.py",
+      "sms_tool/mailbox_vocab/*.py"
     ],
     "Browser registration drivers": [
       "sms_tool/registration_drivers/*.py",
@@ -75,7 +81,7 @@
       "sms_tool/transport/*.py"
     ],
     "Registration/auth": [
-            "sms_tool/accounts/account_2fa.py",
+      "sms_tool/accounts/account_2fa.py",
       "sms_tool/auth_flow/__init__.py",
       "sms_tool/auth_flow/deps.py",
       "sms_tool/auth_flow/steps.py",
@@ -170,7 +176,8 @@
       "sms_tool/accounts/account_health.py",
       "sms_tool/accounts/account_health_queue.py",
       "sms_tool/accounts/account_lifecycle.py",
-      "sms_tool/accounts/account_import.py"
+      "sms_tool/accounts/account_import.py",
+      "sms_tool/accounts/password_set.py"
     ],
     "Payment contracts, catalog and stage gates": [
       "sms_tool/operation_journal.py",

@@ -103,6 +103,108 @@ def load_payment_matrix(value: Any = None) -> list[dict[str, Any]]:
     return cells
 
 
+def _batch_emit_factory(
+    *,
+    batch_id: str,
+    method: str,
+    probe_only: bool,
+    event_path: Path,
+    run_signature: str,
+    event_lock: threading.Lock,
+    progress: Callable[[dict[str, Any]], None] | None,
+    stage_state: dict[str, dict[str, Any]],
+):
+    """Build the per-account stage emitter (timings + event log + progress)."""
+
+    def emit(account_ref: str, stage: str, status: str = "running", **extra: Any) -> None:
+        now_mono = time.monotonic()
+        state = stage_state.setdefault(
+            account_ref,
+            {"started": now_mono, "stage": "", "stage_started": now_mono, "timings": {}, "last_failed_stage": ""},
+        )
+        if state["stage"] and state["stage"] != stage:
+            state["timings"][state["stage"]] = state["timings"].get(state["stage"], 0) + int(
+                (now_mono - state["stage_started"]) * 1000
+            )
+        if state["stage"] != stage:
+            state["stage"] = stage
+            state["stage_started"] = now_mono
+        if status in {"failed", "error"}:
+            state["last_failed_stage"] = stage
+        if extra.get("account_terminal"):
+            state["timings"][stage] = state["timings"].get(stage, 0) + int((now_mono - state["stage_started"]) * 1000)
+            extra.setdefault("duration_ms", int((now_mono - state["started"]) * 1000))
+            extra.setdefault("last_failed_stage", state["last_failed_stage"])
+            extra.setdefault("stage_timings_ms", dict(state["timings"]))
+        event = {
+            "domain": "payment",
+            "run_id": f"{batch_id}:{account_ref}",
+            "operation": "probe" if probe_only else "extract",
+            "batch_id": batch_id,
+            "method": method,
+            "account_ref": account_ref,
+            "stage": stage,
+            "status": status,
+            **extra,
+        }
+        _append_event(event_path, event, run_signature, event_lock)
+        if progress is not None:
+            progress(event)
+
+    return emit
+
+
+def _batch_checkpoint_factory(
+    *,
+    batch_id: str,
+    method: str,
+    started: float,
+    max_workers: int,
+    probe_only: bool,
+    selected: list[str],
+    ordered: list[dict[str, Any] | None],
+    pending: list[tuple[int, str]],
+    cells: list[dict[str, Any]],
+    report_path: Path,
+    run_signature: str,
+    resume_checkpoint: bool,
+    checkpoint_lock: threading.Lock,
+):
+    """Build the throttled checkpoint writer (terminal states always persist)."""
+    last_checkpoint_write = [0.0]
+
+    def checkpoint(status: str, *, force: bool = False) -> dict[str, Any]:
+        # Rebuilding + rewriting the full report on every future completion made
+        # batch IO O(n²); running checkpoints are throttled to one write per
+        # interval while terminal states always persist. A crash can lose at
+        # most one interval of progress, which resume re-runs by signature.
+        now = time.monotonic()
+        if status == "running" and not force and now - last_checkpoint_write[0] < _CHECKPOINT_MIN_INTERVAL_SECONDS:
+            return {}
+        last_checkpoint_write[0] = now
+        results = [_sanitize_report_value(row) for row in ordered if row is not None]
+        report = _build_report(
+            batch_id=batch_id,
+            method=method,
+            started=started,
+            workers=max_workers,
+            probe_only=probe_only,
+            selected_count=len(selected),
+            results=results,
+            cells=cells,
+            report_path=report_path,
+            status=status,
+            resumed=len(selected) - len(pending),
+            run_signature=run_signature,
+            resume_checkpoint=resume_checkpoint,
+        )
+        with checkpoint_lock:
+            _write_checkpoint(report_path, report)
+        return report
+
+    return checkpoint
+
+
 def run_payment_batch(
     emails: list[str],
     *,
@@ -205,73 +307,31 @@ def run_payment_batch(
         process_gate.release()
         raise
     stage_state: dict[str, dict[str, Any]] = {}
-
-    def emit(account_ref: str, stage: str, status: str = "running", **extra: Any) -> None:
-        now_mono = time.monotonic()
-        state = stage_state.setdefault(
-            account_ref,
-            {"started": now_mono, "stage": "", "stage_started": now_mono, "timings": {}, "last_failed_stage": ""},
-        )
-        if state["stage"] and state["stage"] != stage:
-            state["timings"][state["stage"]] = state["timings"].get(state["stage"], 0) + int(
-                (now_mono - state["stage_started"]) * 1000
-            )
-        if state["stage"] != stage:
-            state["stage"] = stage
-            state["stage_started"] = now_mono
-        if status in {"failed", "error"}:
-            state["last_failed_stage"] = stage
-        if extra.get("account_terminal"):
-            state["timings"][stage] = state["timings"].get(stage, 0) + int((now_mono - state["stage_started"]) * 1000)
-            extra.setdefault("duration_ms", int((now_mono - state["started"]) * 1000))
-            extra.setdefault("last_failed_stage", state["last_failed_stage"])
-            extra.setdefault("stage_timings_ms", dict(state["timings"]))
-        event = {
-            "domain": "payment",
-            "run_id": f"{batch_id}:{account_ref}",
-            "operation": "probe" if probe_only else "extract",
-            "batch_id": batch_id,
-            "method": method,
-            "account_ref": account_ref,
-            "stage": stage,
-            "status": status,
-            **extra,
-        }
-        _append_event(event_path, event, run_signature, event_lock)
-        if progress is not None:
-            progress(event)
-
-    last_checkpoint_write = [0.0]
-
-    def checkpoint(status: str, *, force: bool = False) -> dict[str, Any]:
-        # Rebuilding + rewriting the full report on every future completion made
-        # batch IO O(n²); running checkpoints are throttled to one write per
-        # interval while terminal states always persist. A crash can lose at
-        # most one interval of progress, which resume re-runs by signature.
-        now = time.monotonic()
-        if status == "running" and not force and now - last_checkpoint_write[0] < _CHECKPOINT_MIN_INTERVAL_SECONDS:
-            return {}
-        last_checkpoint_write[0] = now
-        results = [_sanitize_report_value(row) for row in ordered if row is not None]
-        report = _build_report(
-            batch_id=batch_id,
-            method=method,
-            started=started,
-            workers=max_workers,
-            probe_only=probe_only,
-            selected_count=len(selected),
-            results=results,
-            cells=cells,
-            report_path=report_path,
-            status=status,
-            resumed=len(selected) - len(pending),
-            run_signature=run_signature,
-            resume_checkpoint=resume_checkpoint,
-        )
-        with checkpoint_lock:
-            _write_checkpoint(report_path, report)
-        return report
-
+    emit = _batch_emit_factory(
+        batch_id=batch_id,
+        method=method,
+        probe_only=probe_only,
+        event_path=event_path,
+        run_signature=run_signature,
+        event_lock=event_lock,
+        progress=progress,
+        stage_state=stage_state,
+    )
+    checkpoint = _batch_checkpoint_factory(
+        batch_id=batch_id,
+        method=method,
+        started=started,
+        max_workers=max_workers,
+        probe_only=probe_only,
+        selected=selected,
+        ordered=ordered,
+        pending=pending,
+        cells=cells,
+        report_path=report_path,
+        run_signature=run_signature,
+        resume_checkpoint=resume_checkpoint,
+        checkpoint_lock=checkpoint_lock,
+    )
     try:
         if pending:
             checkpoint("running", force=True)
@@ -341,67 +401,25 @@ def _run_one_row(
 ) -> tuple[int, dict[str, Any]]:
     """Run one account's JIT auth, capability probe and payment execution.
 
-    Extracted verbatim from the ``run_one`` closure (2026-10-23). The parameter
-    names are exactly the names the body already used, so the body is unchanged
-    apart from the dedent: the closure became an explicit argument list instead
-    of a hidden one. ``run_payment_batch`` keeps the orchestration (checkpoint,
-    executor, report) and submits this function.
+    Extracted from the ``run_one`` closure (2026-10-23); the stage helpers below
+    keep each branch short so no single worker body grows past the function
+    length ratchet while preserving every emit/timing hook in order.
     """
     account_ref = _account_ref(email)
     emit(account_ref, "routing")
     seed_context, _ = load_account_seed(email=email)
     seed_country = _registration_country(seed_context)
-    cell = _matrix_cell_for(index, cells, method, seed_country)
-    kwargs = _cell_payment_kwargs(
+    cell, kwargs, checkout_route = _resolve_row_route(
+        index,
+        cells,
+        method,
         base_kwargs,
-        cell,
         proxy,
-        payment_method=method,
-        pool_index=index,
+        seed_country,
     )
-    kwargs.pop("proxy", None)
-    plan = kwargs.get("payment_route_plan")
-    if plan is None:
-        plan = PaymentRoutePlanner(CFG).plan(
-            method,
-            options=kwargs,
-            default_proxy=proxy,
-            pool_offset=index,
-        )
-        kwargs = {**kwargs, **plan.to_adapter_options(), "payment_route_plan": plan}
-    checkout_route = plan.proxy_for("auth_gate") or plan.checkout_proxy or proxy
-    if checkout_route:
-        kwargs["checkout_proxy"] = checkout_route
 
     emit(account_ref, "auth_gate")
-    manual_token = ""
-    for token_email, token_value in (access_tokens or {}).items():
-        if str(token_email).strip().lower() == email.strip().lower():
-            manual_token = str(token_value or "").strip()
-            break
-    if manual_token:
-        from ..accounts.account_liveness import probe_account_liveness
-
-        probe = probe_account_liveness(
-            {"email": email, "access_token": manual_token}, proxy=checkout_route, timeout=timeout
-        )
-        auth = {
-            "ok": int(probe.get("status_code") or 0) == 200,
-            "access_token": manual_token,
-            "auth_context": {"email": email, "access_token": manual_token},
-            "probed": True,
-            "refreshed": False,
-            "probe": probe,
-            "error": "" if int(probe.get("status_code") or 0) == 200 else str(probe.get("error") or "token_invalid"),
-        }
-    else:
-        auth = ensure_payment_access_token(
-            email=email,
-            proxy=checkout_route,
-            timeout=timeout,
-            relogin_on_401=jit_refresh,
-            stabilization_probes=1,
-        )
+    auth = _resolve_row_auth(email, checkout_route, timeout, jit_refresh, access_tokens)
     auth_country = _registration_country(auth.get("auth_context"))
     registration_country = auth_country or seed_country
     expected_cell = _matrix_cell_for(index, cells, method, registration_country)
@@ -427,68 +445,22 @@ def _run_one_row(
         "error": "",
     }
     if not auth.get("ok"):
-        row["decision"] = str(auth.get("error") or "jit_auth_failed")
-        row["error"] = row["decision"]
-        if auth.get("terminal"):
-            row["retryable"] = False
-        # account_deactivated 是永久终态。ensure_payment_access_token 已经把终态
-        # 探测出来，但以前只写进 row["decision"] 就返回了，SQLite accounts 表
-        # 不会被更新 —— 下次批量还会把这个 deactivated 账号选进来再 JIT 一次，
-        # 白浪费一次 probe + 一次恢复链。这里显式落库，让后续批次过滤掉它。
-        if auth.get("terminal") or row["decision"] == "account_deactivated":
-            try:
-                from ..accounts.account_recovery import _persist_permanent_deactivation, is_permanently_deactivated
-
-                seed_data, _ = load_account_seed(email=email)
-                if seed_data is not None and is_permanently_deactivated(seed_data):
-                    _persist_permanent_deactivation(seed_data)
-                    row["terminal_persisted"] = True
-            except (OSError, ValueError, TypeError, RuntimeError) as exc:
-                # 落库失败不影响批次主流程，只标记一下，避免拖垮整批。
-                row["terminal_persisted"] = False
-                row["terminal_persist_error"] = _canonical_sanitize_text(str(exc))
-        row["status"] = "failed"
-        emit(account_ref, "auth_gate", "failed", detail=row["decision"], account_terminal=True)
-        timing = stage_state.get(account_ref, {})
-        row.update(
-            {
-                "stage_timings_ms": dict(timing.get("timings") or {}),
-                "total_duration_ms": int((time.monotonic() - timing.get("started", time.monotonic())) * 1000),
-                "last_failed_stage": timing.get("last_failed_stage") or "auth_gate",
-            }
-        )
+        _apply_auth_failure_row(row, auth, email=email, account_ref=account_ref, emit=emit, stage_state=stage_state)
         return index, row
     emit(account_ref, "auth_gate", "completed")
     if cell.get("matrix_mismatch") or matrix_route_mismatch:
-        row["eligible"] = False
-        row["decision"] = "matrix_registration_country_mismatch"
-        row["error"] = row["decision"]
-        row["retryable"] = False
-        emit(account_ref, "validation", "failed", detail=row["decision"], account_terminal=True)
-        timing = stage_state.get(account_ref, {})
-        row.update(
-            {
-                "stage_timings_ms": dict(timing.get("timings") or {}),
-                "total_duration_ms": int((time.monotonic() - timing.get("started", time.monotonic())) * 1000),
-                "last_failed_stage": timing.get("last_failed_stage") or "validation",
-            }
-        )
+        _apply_matrix_mismatch_row(row, account_ref=account_ref, emit=emit, stage_state=stage_state)
         return index, row
     if probe_only:
         emit(account_ref, "capability_probe")
-        capability: dict[str, Any] = {}
-        probe_attempt = 0
-        for probe_attempt in range(1, retry_count + 2):
-            capability = probe_payment_method(
-                access_token=str(auth.get("access_token") or ""),
-                payment_method=method,
-                auth_context=auth.get("auth_context") if isinstance(auth.get("auth_context"), dict) else None,
-                proxy=checkout_route,
-                timeout=max(5, int(timeout or 30)),
-                **kwargs,
-            )
-            if capability.get("ok") or not _is_transient(capability) or probe_attempt > retry_count:
-                break
+        capability, probe_attempt = _probe_capability_with_retries(
+            auth,
+            method=method,
+            checkout_route=checkout_route,
+            timeout=timeout,
+            retry_count=retry_count,
+            kwargs=kwargs,
+        )
         public = _public_payment_result(capability)
         decision = str(public.get("decision") or public.get("error_code") or "capability_unknown")
         row.update(public)
@@ -508,67 +480,289 @@ def _run_one_row(
             "completed" if row.get("ok") else "failed",
             account_terminal=True,
         )
-        timing = stage_state.get(account_ref, {})
+        _apply_row_timing(row, account_ref, stage_state)
+        return index, row
+    if method == "paypal" and not _apply_paypal_capability_gate(
+        row,
+        auth,
+        public_auth,
+        account_ref=account_ref,
+        method=method,
+        checkout_route=checkout_route,
+        timeout=timeout,
+        retry_count=retry_count,
+        kwargs=kwargs,
+        emit=emit,
+        stage_state=stage_state,
+    ):
+        return index, row
+    last, attempt = _run_provider_attempts(
+        row,
+        email=email,
+        account_ref=account_ref,
+        method=method,
+        checkout_route=checkout_route,
+        auth=auth,
+        retry_count=retry_count,
+        batch_id=batch_id,
+        report_path=report_path,
+        kwargs=kwargs,
+        emit=emit,
+    )
+    authorization_queue = _enqueue_paypal_authorization(
+        method,
+        last,
+        email=email,
+        batch_id=batch_id,
+        account_ref=account_ref,
+        report_path=report_path,
+    )
+    _apply_payment_result(
+        row,
+        last,
+        authorization_queue,
+        attempt=attempt,
+        method=method,
+        public_auth=public_auth,
+        account_ref=account_ref,
+        emit=emit,
+        stage_state=stage_state,
+    )
+    return index, row
+
+
+def _apply_matrix_mismatch_row(
+    row: dict[str, Any],
+    *,
+    account_ref: str,
+    emit: Callable[..., None],
+    stage_state: dict[str, dict[str, Any]],
+) -> None:
+    row["eligible"] = False
+    row["decision"] = "matrix_registration_country_mismatch"
+    row["error"] = row["decision"]
+    row["retryable"] = False
+    emit(account_ref, "validation", "failed", detail=row["decision"], account_terminal=True)
+    _apply_row_timing(row, account_ref, stage_state, fallback="validation")
+
+
+def _resolve_row_route(
+    index: int,
+    cells: list[dict[str, Any]],
+    method: str,
+    base_kwargs: dict[str, Any],
+    proxy: Any,
+    seed_country: str,
+) -> tuple[dict[str, Any], dict[str, Any], Any]:
+    cell = _matrix_cell_for(index, cells, method, seed_country)
+    kwargs = _cell_payment_kwargs(
+        base_kwargs,
+        cell,
+        proxy,
+        payment_method=method,
+        pool_index=index,
+    )
+    kwargs.pop("proxy", None)
+    plan = kwargs.get("payment_route_plan")
+    if plan is None:
+        plan = PaymentRoutePlanner(CFG).plan(
+            method,
+            options=kwargs,
+            default_proxy=proxy,
+            pool_offset=index,
+        )
+        kwargs = {**kwargs, **plan.to_adapter_options(), "payment_route_plan": plan}
+    checkout_route = plan.proxy_for("auth_gate") or plan.checkout_proxy or proxy
+    if checkout_route:
+        kwargs["checkout_proxy"] = checkout_route
+    return cell, kwargs, checkout_route
+
+
+def _resolve_row_auth(
+    email: str,
+    checkout_route: Any,
+    timeout: int,
+    jit_refresh: bool,
+    access_tokens: dict[str, str] | None,
+) -> dict[str, Any]:
+    manual_token = ""
+    for token_email, token_value in (access_tokens or {}).items():
+        if str(token_email).strip().lower() == email.strip().lower():
+            manual_token = str(token_value or "").strip()
+            break
+    if manual_token:
+        from ..accounts.account_liveness import probe_account_liveness
+
+        probe = probe_account_liveness(
+            {"email": email, "access_token": manual_token}, proxy=checkout_route, timeout=timeout
+        )
+        return {
+            "ok": int(probe.get("status_code") or 0) == 200,
+            "access_token": manual_token,
+            "auth_context": {"email": email, "access_token": manual_token},
+            "probed": True,
+            "refreshed": False,
+            "probe": probe,
+            "error": "" if int(probe.get("status_code") or 0) == 200 else str(probe.get("error") or "token_invalid"),
+        }
+    return ensure_payment_access_token(
+        email=email,
+        proxy=checkout_route,
+        timeout=timeout,
+        relogin_on_401=jit_refresh,
+        stabilization_probes=1,
+    )
+
+
+def _apply_row_timing(
+    row: dict[str, Any],
+    account_ref: str,
+    stage_state: dict[str, dict[str, Any]],
+    *,
+    fallback: str | None = None,
+) -> None:
+    timing = stage_state.get(account_ref, {})
+    last_failed = timing.get("last_failed_stage")
+    if not last_failed and fallback is not None:
+        last_failed = fallback
+    row.update(
+        {
+            "stage_timings_ms": dict(timing.get("timings") or {}),
+            "total_duration_ms": int((time.monotonic() - timing.get("started", time.monotonic())) * 1000),
+            "last_failed_stage": last_failed,
+        }
+    )
+
+
+def _apply_auth_failure_row(
+    row: dict[str, Any],
+    auth: dict[str, Any],
+    *,
+    email: str,
+    account_ref: str,
+    emit: Callable[..., None],
+    stage_state: dict[str, dict[str, Any]],
+) -> None:
+    row["decision"] = str(auth.get("error") or "jit_auth_failed")
+    row["error"] = row["decision"]
+    if auth.get("terminal"):
+        row["retryable"] = False
+    # account_deactivated 是永久终态。ensure_payment_access_token 已经把终态
+    # 探测出来，但以前只写进 row["decision"] 就返回了，SQLite accounts 表
+    # 不会被更新 —— 下次批量还会把这个 deactivated 账号选进来再 JIT 一次，
+    # 白浪费一次 probe + 一次恢复链。这里显式落库，让后续批次过滤掉它。
+    if auth.get("terminal") or row["decision"] == "account_deactivated":
+        try:
+            from ..accounts.account_recovery import _persist_permanent_deactivation, is_permanently_deactivated
+
+            seed_data, _ = load_account_seed(email=email)
+            if seed_data is not None and is_permanently_deactivated(seed_data):
+                _persist_permanent_deactivation(seed_data)
+                row["terminal_persisted"] = True
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            # 落库失败不影响批次主流程，只标记一下，避免拖垮整批。
+            row["terminal_persisted"] = False
+            row["terminal_persist_error"] = _canonical_sanitize_text(str(exc))
+    row["status"] = "failed"
+    emit(account_ref, "auth_gate", "failed", detail=row["decision"], account_terminal=True)
+    _apply_row_timing(row, account_ref, stage_state, fallback="auth_gate")
+
+
+def _probe_capability_with_retries(
+    auth: dict[str, Any],
+    *,
+    method: str,
+    checkout_route: Any,
+    timeout: int,
+    retry_count: int,
+    kwargs: dict[str, Any],
+) -> tuple[dict[str, Any], int]:
+    capability: dict[str, Any] = {}
+    probe_attempt = 0
+    for probe_attempt in range(1, retry_count + 2):
+        capability = probe_payment_method(
+            access_token=str(auth.get("access_token") or ""),
+            payment_method=method,
+            auth_context=auth.get("auth_context") if isinstance(auth.get("auth_context"), dict) else None,
+            proxy=checkout_route,
+            timeout=max(5, int(timeout or 30)),
+            **kwargs,
+        )
+        if capability.get("ok") or not _is_transient(capability) or probe_attempt > retry_count:
+            break
+    return capability, probe_attempt
+
+
+def _apply_paypal_capability_gate(
+    row: dict[str, Any],
+    auth: dict[str, Any],
+    public_auth: dict[str, Any],
+    *,
+    account_ref: str,
+    method: str,
+    checkout_route: Any,
+    timeout: int,
+    retry_count: int,
+    kwargs: dict[str, Any],
+    emit: Callable[..., None],
+    stage_state: dict[str, dict[str, Any]],
+) -> bool:
+    emit(account_ref, "capability_probe")
+    capability, probe_attempt = _probe_capability_with_retries(
+        auth,
+        method=method,
+        checkout_route=checkout_route,
+        timeout=timeout,
+        retry_count=retry_count,
+        kwargs=kwargs,
+    )
+    public_capability = _public_payment_result(capability)
+    probed_eligible = public_capability.get("eligible")
+    if probed_eligible is not True:
+        decision = str(
+            public_capability.get("decision")
+            or public_capability.get("error_code")
+            or ("trial_ineligible" if probed_eligible is False else "capability_unknown")
+        )
+        row.update(public_capability)
         row.update(
             {
-                "stage_timings_ms": dict(timing.get("timings") or {}),
-                "total_duration_ms": int((time.monotonic() - timing.get("started", time.monotonic())) * 1000),
-                "last_failed_stage": timing.get("last_failed_stage"),
+                "auth": public_auth,
+                "capability_probed": True,
+                "attempted": False,
+                "eligible": probed_eligible if isinstance(probed_eligible, bool) else None,
+                "decision": decision,
+                "attempts": probe_attempt,
+                "error_stage": str(public_capability.get("error_stage") or "eligibility"),
             }
         )
-        return index, row
-    if method == "paypal":
-        emit(account_ref, "capability_probe")
-        capability: dict[str, Any] = {}
-        probe_attempt = 0
-        for probe_attempt in range(1, retry_count + 2):
-            capability = probe_payment_method(
-                access_token=str(auth.get("access_token") or ""),
-                payment_method=method,
-                auth_context=auth.get("auth_context") if isinstance(auth.get("auth_context"), dict) else None,
-                proxy=checkout_route,
-                timeout=max(5, int(timeout or 30)),
-                **kwargs,
-            )
-            if capability.get("ok") or not _is_transient(capability) or probe_attempt > retry_count:
-                break
-        public_capability = _public_payment_result(capability)
-        probed_eligible = public_capability.get("eligible")
-        if probed_eligible is not True:
-            decision = str(
-                public_capability.get("decision")
-                or public_capability.get("error_code")
-                or ("trial_ineligible" if probed_eligible is False else "capability_unknown")
-            )
-            row.update(public_capability)
-            row.update(
-                {
-                    "auth": public_auth,
-                    "capability_probed": True,
-                    "attempted": False,
-                    "eligible": probed_eligible if isinstance(probed_eligible, bool) else None,
-                    "decision": decision,
-                    "attempts": probe_attempt,
-                    "error_stage": str(public_capability.get("error_stage") or "eligibility"),
-                }
-            )
-            if probed_eligible is False:
-                row["classification"] = "ineligible"
-                row["retryable"] = False
-                row["error_stage"] = "eligibility"
-            emit(account_ref, "capability_probe", "failed", detail=decision, account_terminal=True)
-            timing = stage_state.get(account_ref, {})
-            row.update(
-                {
-                    "stage_timings_ms": dict(timing.get("timings") or {}),
-                    "total_duration_ms": int((time.monotonic() - timing.get("started", time.monotonic())) * 1000),
-                    "last_failed_stage": timing.get("last_failed_stage") or "capability_probe",
-                }
-            )
-            return index, row
-        row["capability_probed"] = True
-        row["eligible"] = True
-        emit(account_ref, "capability_probe", "completed")
+        if probed_eligible is False:
+            row["classification"] = "ineligible"
+            row["retryable"] = False
+            row["error_stage"] = "eligibility"
+        emit(account_ref, "capability_probe", "failed", detail=decision, account_terminal=True)
+        _apply_row_timing(row, account_ref, stage_state, fallback="capability_probe")
+        return False
+    row["capability_probed"] = True
+    row["eligible"] = True
+    emit(account_ref, "capability_probe", "completed")
+    return True
+
+
+def _run_provider_attempts(
+    row: dict[str, Any],
+    *,
+    email: str,
+    account_ref: str,
+    method: str,
+    checkout_route: Any,
+    auth: dict[str, Any],
+    retry_count: int,
+    batch_id: str,
+    report_path: Path,
+    kwargs: dict[str, Any],
+    emit: Callable[..., None],
+) -> tuple[dict[str, Any], int]:
     last: dict[str, Any] = {}
     attempt = 0
     for attempt in range(1, retry_count + 2):
@@ -625,22 +819,48 @@ def _run_one_row(
         )
         if last.get("ok") or not _is_transient(last) or attempt > retry_count:
             break
-    authorization_queue: dict[str, Any] = {}
-    if method == "paypal" and last.get("ok") and last.get("url"):
-        try:
-            from ..paypal.authorization_queue import enqueue_paypal_ba_authorization
+    return last, attempt
 
-            authorization_queue = enqueue_paypal_ba_authorization(
-                email=email,
-                approval_url=str(last.get("url") or ""),
-                batch_id=batch_id,
-                account_ref=account_ref,
-                source_report=str(report_path),
-            )
-        except ValueError:
-            # Hosted Checkout links can legitimately omit a BA token. Only
-            # direct BA approval artifacts enter the follow-up queue.
-            authorization_queue = {}
+
+def _enqueue_paypal_authorization(
+    method: str,
+    last: dict[str, Any],
+    *,
+    email: str,
+    batch_id: str,
+    account_ref: str,
+    report_path: Path,
+) -> dict[str, Any]:
+    if method != "paypal" or not last.get("ok") or not last.get("url"):
+        return {}
+    try:
+        from ..paypal.authorization_queue import enqueue_paypal_ba_authorization
+
+        return enqueue_paypal_ba_authorization(
+            email=email,
+            approval_url=str(last.get("url") or ""),
+            batch_id=batch_id,
+            account_ref=account_ref,
+            source_report=str(report_path),
+        )
+    except ValueError:
+        # Hosted Checkout links can legitimately omit a BA token. Only
+        # direct BA approval artifacts enter the follow-up queue.
+        return {}
+
+
+def _apply_payment_result(
+    row: dict[str, Any],
+    last: dict[str, Any],
+    authorization_queue: dict[str, Any],
+    *,
+    attempt: int,
+    method: str,
+    public_auth: dict[str, Any],
+    account_ref: str,
+    emit: Callable[..., None],
+    stage_state: dict[str, dict[str, Any]],
+) -> None:
     public = _public_payment_result(last)
     decision = str(public.get("decision") or public.get("error_code") or ("ready" if public.get("ok") else "failed"))
     eligible = _eligible_from_result(method, public)
@@ -659,22 +879,19 @@ def _run_one_row(
             "authorization_status": str(authorization_queue.get("status") or ""),
         }
     )
+    error_stage = str(row.get("error_stage") or "")
     emit(
         account_ref,
-        "completed" if row.get("ok") else str(row.get("error_stage") or "failed"),
+        "completed" if row.get("ok") else error_stage or "failed",
         "completed" if row.get("ok") else "failed",
         account_terminal=True,
     )
-    timing = stage_state.get(account_ref, {})
-    row.update(
-        {
-            "stage_timings_ms": dict(timing.get("timings") or {}),
-            "total_duration_ms": int((time.monotonic() - timing.get("started", time.monotonic())) * 1000),
-            "last_failed_stage": timing.get("last_failed_stage")
-            or (str(row.get("error_stage") or "") if not row.get("ok") else ""),
-        }
+    _apply_row_timing(
+        row,
+        account_ref,
+        stage_state,
+        fallback="" if row.get("ok") else error_stage,
     )
-    return index, row
 
 
 def _worker_exception_row(index: int, email: str, exc: BaseException) -> dict[str, Any]:
