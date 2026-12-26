@@ -29,35 +29,16 @@
 - **Account & Payment Workflows**: Liveness probing, layered 401 recovery, offline JWT inspection, Plus & GPT Team 5-seat trial detection, native Team hosted checkout extraction, protocol card payment, unified external paylink-server integration, and Codex / CPA / SUB2API import-export.
 - **Native Performance & Local-First Data**: In-process Rust Sentinel VM (zero Node.js dependency) paired with [5 domain PyO3 extensions (88 hot-path units)](docs/current/rust-acceleration.md); sharded configs, sessions, and runtime state stay local and Git-ignored.
 
-Current release notes: [v2026.12.20](./docs/releases/release-v2026.12.20.md)
+Current release notes: [v2026.12.24](./docs/releases/release-v2026.12.24.md)
 
 ## Sponsor
 
-### PepeIP
-
-<a href="https://app.pepeip.com/login?ref=YR6T"><img width="1024" height="120" alt="PepeIP proxy" src="./docs/sponsors/pepeip.jpg" /></a>
-
-[PepeIP](https://app.pepeip.com/login?ref=YR6T) offers dedicated static IPs and focuses on residential proxy services for account management, web automation, and data collection, with customizable IPs and enterprise direct-purchase discounts.
-
-### 2chat.cc
-
-<a href="https://2chat.cc/register?aff=4GAFVGKUWLAK"><img width="1024" height="120" alt="2chat.cc" src="./docs/sponsors/2chat.png" /></a>
-
-[2chat.cc](https://2chat.cc/register?aff=4GAFVGKUWLAK) — one endpoint for mainstream AI models. Unified API access, flexible token relay, simple and efficient, no downgrade, GPT from 0.07x. [Learn more about 2chat.cc](https://2chat.cc/register?aff=4GAFVGKUWLAK)
-
-### IPOasis
-
-<img width="1024" height="120" alt="IPOasis global proxy" src="./docs/sponsors/ipoasis.png" />
-
-[IPOasis](https://www.ipoasis.com/?utm_source=github&utm_medium=sponsor&utm_campaign=github_sponsor&utm_content=GPT-Register-Tool) covers 195+ countries and regions with 80M+ IPs across rotating residential, static residential, mobile, and datacenter proxies.<br>
-With flexible geo-targeting, customizable plans, and stable connections for account management, web automation, and data collection, [start your free IPOasis trial](https://www.ipoasis.com/?utm_source=github&utm_medium=sponsor&utm_campaign=github_sponsor&utm_content=GPT-Register-Tool) to unlock reliable global proxy resources.
-
-### Oxylabs
-
-<a href="https://oxylabs.go2cloud.org/aff_c?offer_id=7&aff_id=2970"><img width="1024" height="120" alt="Oxylabs" src="./docs/sponsors/oxylabs.png" /></a>
-
-- [Oxylabs Global](https://oxylabs.go2cloud.org/aff_c?offer_id=7&aff_id=2970): 100M+ residential IPs, 2M+ datacenter IPs and 4G mobile proxies across 195+ countries/regions, with country and city-level targeting for account registration, cross-border operations and data collection.
-- [Oxylabs China](https://oxylabs.go2cloud.org/aff_c?offer_id=17&aff_id=2970): residential, datacenter and mobile proxies for the China market with a Chinese dashboard for localized onboarding.
+| Sponsor | Banner & Introduction |
+| :--- | :--- |
+| PepeIP | <a href="https://app.pepeip.com/login?ref=YR6T"><img src="./docs/sponsors/pepeip.jpg" width="1024" alt="PepeIP proxy" /></a><br>**[PepeIP](https://app.pepeip.com/login?ref=YR6T)** Offers dedicated static IPs and focuses on residential proxy services for account management, web automation, and data collection, with customizable IPs and enterprise direct-purchase discounts. |
+| 2chat.cc | <a href="https://2chat.cc/register?aff=4GAFVGKUWLAK"><img src="./docs/sponsors/2chat.png" width="1024" alt="2chat.cc" /></a><br>**[2chat.cc](https://2chat.cc/register?aff=4GAFVGKUWLAK)** One endpoint for mainstream AI models. Unified API access, flexible token relay, simple and efficient, no downgrade, GPT from 0.07x. [Learn more about 2chat.cc](https://2chat.cc/register?aff=4GAFVGKUWLAK) |
+| IPOasis | <a href="https://www.ipoasis.com/?utm_source=github&utm_medium=sponsor&utm_campaign=github_sponsor&utm_content=GPT-Register-Tool"><img src="./docs/sponsors/ipoasis.png" width="1024" alt="IPOasis global proxy" /></a><br>**[IPOasis](https://www.ipoasis.com/?utm_source=github&utm_medium=sponsor&utm_campaign=github_sponsor&utm_content=GPT-Register-Tool)** Covers 195+ countries and regions with 80M+ IPs across rotating residential, static residential, mobile, and datacenter proxies. With flexible geo-targeting, customizable plans, and stable connections for account management, web automation, and data collection, [start your free IPOasis trial](https://www.ipoasis.com/?utm_source=github&utm_medium=sponsor&utm_campaign=github_sponsor&utm_content=GPT-Register-Tool) to unlock reliable global proxy resources. |
+| Browser302 | <a href="https://browser302.com/?ref=0a1860d671cd05b69e&lang=en&utm_source=github&utm_medium=sponsor&utm_campaign=gpt_register_tool"><img src="./docs/sponsors/browser302.png" width="1024" alt="Browser302 Cloud Anti-Detect Browser" /></a><br>**[Browser302 Cloud Anti-Detect Browser](https://browser302.com/?ref=0a1860d671cd05b69e&lang=en&utm_source=github&utm_medium=sponsor&utm_campaign=gpt_register_tool) × [Proxy302 Global Residential Proxies](https://proxy302.com/?ref=0a1860d671cd05b69e&utm_source=github&utm_medium=sponsor&utm_campaign=gpt_register_tool)** 195+ country sticky dynamic & dedicated static residential IPs paired with C++-patched Chromium 159 cloud containers (Win32 Direct3D11, 0 Runtime.enable leak, ?humanize=guard kinematics) over 1-line Stealth CDP with 0 MB local RAM. First month Pro for $5 with code `XMAS5`. |
 
 [![Buy me AI tokens](https://buymeatokens.com/api/badge/2951461586)](https://buymeatokens.com/2951461586?ref=badge)
 
@@ -73,10 +54,10 @@ With flexible geo-targeting, customizable plans, and stable connections for acco
 
 | Area | Core Capabilities |
 | --- | --- |
-| **Dual-lane registration & OTP** | Built-in protocol lane + browser drivers (Playwright / Camoucat / Roxy / Cloak), unified ReMail / Smailr / CFWorker / Graph / IMAP / Gmail / iCloud mailbox pools, multi-vendor SMS (SMSBower / HeroSMS / Grizzly / NexSMS), pulse scheduling, checkpoint resume, and HTTP 200 AT verification |
+| **Dual-lane registration & OTP** | Built-in protocol lane + browser drivers (Playwright / Camoucat / Roxy / Cloak / Browser302 cloud browser), unified ReMail / Smailr / CFWorker / Graph / IMAP / Gmail / iCloud mailbox pools, multi-vendor SMS (SMSBower / HeroSMS / Grizzly / NexSMS), pulse scheduling, checkpoint resume, and HTTP 200 AT verification |
 | **Protocol consistency & isolation** | Per-account sticky proxy binding, GeoIP-aligned locale & timezone headers, in-process Sentinel token minting, three-hop network preflight, and 403/429 circuit protection before consuming mailboxes or OTPs |
 | **Account health & governance** | Session JSON + SQLite dual index; concurrent liveness probing, offline JWT lightweight inspection (`--inspect-accounts`), layered 401 relogin recovery, auto 2FA enrollment, Plus & GPT Team 5-seat trial detection, and Codex / CPA / SUB2API import-export |
-| **16 payment methods & card engine** | 15 Plus methods routed via `sms_tool/pay_link/extract_server.py` to an external Paylink Extraction Server (client only: bring your own API base and CDK — see [Paylink Extraction Server](docs/current/paylink-extract-server.md); query the remaining CDK quota from the Payment link extraction window or `python -m sms_tool --extract-server-quota`; optional third-party **Seashore one-stop** adapter (`protocol_payments.seashore_server`, UPI task exchange, not the `/api/v1/extract` contract — `python -m sms_tool --seashore-quota`, section 6 of the same doc)), plus native in-process GPT Team 5-seat trial checkout (`team_trial`) and non-CAPTCHA Stripe `cs_` / ChatGPT `oaics_` protocol card payment (stopping safely on 3DS challenges) |
+| **16 payment methods & card engine** | 14 methods routed via `sms_tool/pay_link/extract_server.py` to an external Paylink Extraction Server (`upi` runs in-process via `native_upi` in `sms_tool/upi_link` since 2026-12-23) (client only: bring your own API base and CDK — see [Paylink Extraction Server](docs/current/paylink-extract-server.md); query the remaining CDK quota from the Payment link extraction window or `python -m sms_tool --extract-server-quota`; optional third-party **Seashore one-stop** adapter (`protocol_payments.seashore_server`, UPI task exchange, not the `/api/v1/extract` contract — `python -m sms_tool --seashore-quota`, section 6 of the same doc; only intercepts methods on the `extract_server` adapter)), plus native in-process GPT Team 5-seat trial checkout (`team_trial`) and non-CAPTCHA Stripe `cs_` / ChatGPT `oaics_` protocol card payment (stopping safely on 3DS challenges) |
 | **Native Rust acceleration** | `native/sentinel_vm/` compiles to an in-process `sentinel_vm.dll` FFI with **zero Node.js dependency**; 5 domain PyO3 extensions (88 `rust-anything` units) accelerate 199 hot CPU functions with 0 `unsafe` and 0 MinGW runtime DLLs; see [Rust acceleration](docs/current/rust-acceleration.md) |
 | **Modern desktop workbench** | Light / Dark / System theme modes and Chinese / English UI switching; live throughput & failure-class metrics bar, collapsible log/task drawer, inline proxy-pool speed testing, system tray & `Ctrl+Alt+R` hotkey, and one-click workspace backup/restore |
 

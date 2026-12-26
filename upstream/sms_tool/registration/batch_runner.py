@@ -1,4 +1,5 @@
 import logging
+import sqlite3
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 import uuid
@@ -45,11 +46,14 @@ from .batch_helpers import (
     _unique_mailboxes,
     check_node_runner_readiness as check_node_runner_readiness,
     classify_error,
+    defer_success_lease_release,
+    drain_deferred_leases,
     ensure_batch_sentinel_readiness as _ensure_batch_sentinel_readiness_impl,
     safe_print,
     sanitize_text,
 )
 from ..kernel.native_loader import load_native_module
+from .flags import coerce_flag
 from .identity_stages import draw_protocol_fingerprint_name
 from .preflight import fresh_preflight_verdict, touch_preflight_cache
 from .result import record_mailbox_purchase_for_reclaim, safe_proxy_audit
@@ -422,6 +426,14 @@ def _extract_probe_exit_trace(payload: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def _release_environment_lease(lease, result, worker_proxy: str | None) -> None:
+    """Best-effort lease bookkeeping; a ledger/SQLite failure must never kill a run."""
+    try:
+        _release_environment_lease_inner(lease, result, worker_proxy)
+    except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError) as exc:
+        _LOGGER.debug("batch runner lease bookkeeping skipped: %s", exc)
+
+
+def _release_environment_lease_inner(lease, result, worker_proxy: str | None) -> None:
     """Attach what the wire actually showed, then let the egress go."""
     if not isinstance(lease, dict) or not lease.get("lease_id"):
         return
@@ -514,24 +526,10 @@ def _drop_already_registered(mailboxes):
         return items, [], []
     _raw_registration_cfg: object = CFG.get("registration")
     registration_cfg: dict = _raw_registration_cfg if isinstance(_raw_registration_cfg, dict) else {}
-    skip_registered = registration_cfg.get("skip_registered_mailboxes", True) not in (
-        False,
-        0,
-        "0",
-        "false",
-        "False",
-        "no",
-    )
+    skip_registered = coerce_flag(registration_cfg.get("skip_registered_mailboxes", True), True)
     if not skip_registered:
         return items, [], []
-    deprioritize = registration_cfg.get("deprioritize_base_conflicts", True) not in (
-        False,
-        0,
-        "0",
-        "false",
-        "False",
-        "no",
-    )
+    deprioritize = coerce_flag(registration_cfg.get("deprioritize_base_conflicts", True), True)
 
     emails = [str(getattr(mailbox, "email", "") or "").strip() for mailbox in items]
     try:
@@ -733,7 +731,12 @@ def _invoke_batch_email_attempt(
         result = {"success": False, "error": "invalid_registration_result", "failure_class": "unknown"}
     rotated_proxy = str(proxy_metadata.pop("_effective_proxy", "") or "").strip()
     effective_proxy = rotated_proxy or worker_proxy
-    _release_environment_lease(environment_lease, result, effective_proxy)
+    # Successful attempts hold their lease until on_result persists session/AT/TOTP;
+    # failed attempts release right away.
+    if result.get("success"):
+        defer_success_lease_release(batch_id, _release_environment_lease, environment_lease, result, effective_proxy)
+    else:
+        _release_environment_lease(environment_lease, result, effective_proxy)
     failure_class = str(result.get("failure_class") or "").strip().lower()
     if not failure_class and not result.get("success"):
         failure_class = classify_error(result)
@@ -910,10 +913,36 @@ def _cfg_dict(key: str) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def _reclaim_cancelled_mailboxes(mailboxes: Any, results: list[dict[str, Any]]) -> None:
+    """Keep paid mailboxes whose accounts were cancelled before completion.
+
+    Cooperative cancellation returns ``registration_cancelled`` rows for every
+    remaining index (``batch_helpers._cancelled_batch_result`` / pulse).
+    Without this record the supplier tokens of untouched mailboxes live only in
+    the dying process, and the next run pays for the same slots again.
+    """
+    if not mailboxes or not results:
+        return
+    for index, result in enumerate(results):
+        if index >= len(mailboxes):
+            break
+        if not isinstance(result, dict):
+            continue
+        if str(result.get("error") or "") != "registration_cancelled":
+            continue
+        record_mailbox_purchase_for_reclaim(
+            mailboxes[index],
+            failure_class="cancelled",
+            error="registration_cancelled",
+            config=CFG,
+        )
+
+
 def _reclaim_unsubmitted_parked_mailboxes(
     breaker: BatchCircuitBreaker, mailboxes: Any, results: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Keep paid mailboxes that were never submitted after a circuit-breaker trip."""
+    """Keep paid mailboxes that were never submitted after a breaker trip or cancel."""
+    _reclaim_cancelled_mailboxes(mailboxes, results)
     if not (breaker.tripped and mailboxes):
         return results
     seen_emails = {
@@ -952,6 +981,23 @@ def _resolve_prewarmed_sentinel(prewarmed: dict[Any, Any], index: Any) -> Any:
         return None
 
 
+def _prepare_batch_mailboxes(mailboxes):
+    """Dedupe + drop already-registered / dead-end mailboxes; ``None`` when nothing is left."""
+    mailboxes = _unique_mailboxes(mailboxes)
+    mailboxes, skipped_registered, skipped_dead = _drop_already_registered(mailboxes)
+    if skipped_registered:
+        _announce_skipped(skipped_registered)
+    if skipped_dead:
+        _announce_dead_end(skipped_dead)
+    if (skipped_registered or skipped_dead) and not mailboxes:
+        safe_print(
+            "[!] Every available mailbox is already registered or a known dead end; nothing to sign up. "
+            "Add fresh mailboxes, or set registration.skip_registered_mailboxes=false to attempt them anyway."
+        )
+        return None
+    return mailboxes
+
+
 def run_batch_impl(
     count=1,
     proxy=None,
@@ -980,17 +1026,8 @@ def run_batch_impl(
     registration_driver = normalize_registration_driver(registration_driver, CFG)
     email_cfg = _cfg_dict("email_registration")
     backend = ensure_batch_sentinel_readiness(CFG, registration_driver)
-    mailboxes = _unique_mailboxes(mailboxes)
-    mailboxes, skipped_registered, skipped_dead = _drop_already_registered(mailboxes)
-    if skipped_registered:
-        _announce_skipped(skipped_registered)
-    if skipped_dead:
-        _announce_dead_end(skipped_dead)
-    if (skipped_registered or skipped_dead) and not mailboxes:
-        safe_print(
-            "[!] Every available mailbox is already registered or a known dead end; nothing to sign up. "
-            "Add fresh mailboxes, or set registration.skip_registered_mailboxes=false to attempt them anyway."
-        )
+    mailboxes = _prepare_batch_mailboxes(mailboxes)
+    if mailboxes is None:
         return []
     _prune_stale_checkpoints_best_effort()
     batch_id = str(batch_id or "").strip() or uuid.uuid4().hex
@@ -1084,6 +1121,7 @@ def run_batch_impl(
             index=index,
             on_result=on_result,
         )
+        drain_deferred_leases(batch_id, result)
 
     def _current_success_count() -> int:
         with progress_lock:

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import random
 import shutil
+import threading
 import time
 import warnings
+from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -20,7 +23,9 @@ from ...proxy.entry import normalize_proxy_url
 from ..base import BrowserRegistrationError
 from ..browser_flow.decisions import DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH
 from ..browser_session import PlaywrightBrowserSession
+from ..data_saver import BrowserDataSaverConfig
 from ..stealth import apply_playwright_stealth
+from .profiles import runtime_dir
 from ..platform_patches import camoucat_launch_env
 
 logger = logging.getLogger(__name__)
@@ -794,3 +799,252 @@ class RoxyBrowserSession(ConnectedPlaywrightSession):
                 )
         self.profile_id = ""
         self.user_id = ""
+
+
+_B302_DELETE_TIMEOUT_SECONDS = 6.0
+_B302_PENDING_RETRY_TIMEOUT_SECONDS = 4.0
+_B302_PENDING_MAX = 32
+_B302_PENDING_LOCK = threading.Lock()
+_B302_HUMANIZE_MODES = frozenset({"guard", "turbo"})
+
+
+class Browser302BrowserSession(ConnectedPlaywrightSession):
+    """Browser302 cloud Chromium container connected over Stealth CDP.
+
+    Uses the account's bound lane proxy (``proxyUrl``) when available so exit IP
+    stays on the account's proxy slot; otherwise asks Browser302 for a country
+    sticky residential exit (requires Proxy302 dynamic traffic balance).
+    """
+
+    # Remote CDP contexts belong to the cloud container; do not let the browser
+    # pool close/recreate them via Browser.new_context(). Relaunch per account.
+    release_account_context = None  # type: ignore[assignment]
+    renew_account_context = None  # type: ignore[assignment]
+
+    def __init__(self, *, config: Mapping[str, Any], **kwargs: Any) -> None:
+        # Light page-level filter (image/media only) defaults ON for browser302,
+        # with route.fetch static cache OFF by default (cold cache route.fetch was
+        # slower and caused in-flight TargetClosedError on close). Explicit
+        # browser_data_saver.enabled / asset_cache_enabled / BROWSER_DATA_SAVER wins.
+        super().__init__(
+            data_saver_config=BrowserDataSaverConfig.from_config(
+                config, default_enabled=True, default_asset_cache=False
+            ),
+            **kwargs,
+        )
+        self._config = config
+        self.driver_config = _driver_config(config, "browser302")
+        self._persistent = False
+        self.api_base = ""
+        self.api_key = ""
+        self.session_id = ""
+        self.owner_takeover_url = ""
+        self.live_view_url = ""
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+
+    def _lane_proxy_url(self) -> str:
+        if not bool(self.driver_config.get("use_lane_proxy", True)) or not self.proxy:
+            return ""
+        return normalize_proxy_url(str(self.proxy).strip())
+
+    def _build_create_payload(self) -> dict[str, Any]:
+        country = str(self.driver_config.get("country") or "US").strip().upper()[:2] or "US"
+        proxy_mode = str(self.driver_config.get("proxy_mode") or "residential").strip().lower() or "residential"
+        humanize_mode = str(self.driver_config.get("humanize_mode") or "").strip().lower()
+        lane_proxy = self._lane_proxy_url()
+
+        create_payload: dict[str, Any] = {
+            "country": country,
+            "platform": "ai",
+            "group": "GPT-Register-Tool",
+        }
+        if lane_proxy:
+            create_payload["proxyUrl"] = lane_proxy
+        else:
+            create_payload["proxy"] = proxy_mode
+        # humanize_mode is opt-in: "guard" pauses on password/payment actions
+        # until someone approves via ownerTakeoverUrl. Reject typos instead of
+        # forwarding unknown strings silently.
+        if humanize_mode and humanize_mode != "off":
+            if humanize_mode in _B302_HUMANIZE_MODES:
+                create_payload["humanize"] = humanize_mode
+            else:
+                logger.warning(
+                    "Browser302 invalid humanize_mode %r ignored (allowed: guard, turbo, off)", humanize_mode
+                )
+        locale = str(self.driver_config.get("locale") or self.locale or "").strip()
+        timezone_id = str(self.driver_config.get("timezone") or self.timezone_id or "").strip()
+        if locale:
+            create_payload["locale"] = locale
+        if timezone_id:
+            create_payload["timezone"] = timezone_id
+        return create_payload
+
+    def _create_cloud_session(self, create_payload: dict[str, Any]) -> str:
+        req_timeout = min(60, max(15, self.timeout_ms // 1000))
+        started = time.monotonic()
+        try:
+            resp = curl_requests.request(  # pyright: ignore[reportArgumentType]
+                "POST",
+                f"{self.api_base}/api/v1/sessions",
+                headers=self._headers(),
+                json=create_payload,
+                timeout=req_timeout,
+            )
+            try:
+                data = resp.json() if resp.content else {}
+            except ValueError:
+                data = {}
+        except (curl_requests.RequestsError, OSError, ValueError) as exc:
+            raise BrowserRegistrationError("browser302_api_error", type(exc).__name__) from exc
+
+        status_code = int(resp.status_code or 0)
+        cdp_url = str(data.get("cdpUrl") or "").strip() if isinstance(data, Mapping) else ""
+        if status_code >= 400 or not cdp_url:
+            detail = (
+                str(data.get("code") or f"http_{status_code}") if isinstance(data, Mapping) else f"http_{status_code}"
+            )
+            raise BrowserRegistrationError("browser302_session_create_failed", detail)
+
+        self.session_id = str(data.get("sessionId") or "").strip()
+        self.owner_takeover_url = str(data.get("ownerTakeoverUrl") or "").strip()
+        self.live_view_url = str(data.get("liveViewUrl") or "").strip()
+        elapsed = time.monotonic() - started
+        if elapsed >= 30.0:
+            logger.warning(
+                "Browser302 cloud session create slow (%.1fs, session=%s)",
+                elapsed,
+                self.session_id or "?",
+            )
+        return cdp_url
+
+    def _adopt_browser(self, browser: Any) -> None:
+        super()._adopt_browser(browser)
+        # Browser302 skips JS stealth by default (_SKIPPED_PROVIDERS). A/B re-enable
+        # via registration.drivers.browser302.playwright_stealth: true.
+        if (
+            self.driver_config.get("playwright_stealth") is True
+            and self.stealth_status.get("reason") == "skipped_for_provider"
+        ):
+            self.stealth_status = apply_playwright_stealth(
+                self.context,
+                self.page,
+                label="browser302-a-b",
+                provider_prefix="browser302_opt_in",
+            )
+
+    def _pending_queue_path(self) -> Path:
+        return runtime_dir(self._config) / "browser302_pending_deletes.json"
+
+    def _read_pending_deletes(self) -> list[dict[str, str]]:
+        try:
+            raw = json.loads(self._pending_queue_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return []
+        if not isinstance(raw, list):
+            return []
+        return [
+            {"api_base": str(item["api_base"]), "session_id": str(item["session_id"])}
+            for item in raw
+            if isinstance(item, Mapping) and item.get("api_base") and item.get("session_id")
+        ]
+
+    def _write_pending_deletes(self, items: list[dict[str, str]]) -> None:
+        path = self._pending_queue_path()
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        with contextlib.suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(items, ensure_ascii=True), encoding="utf-8")
+            tmp.replace(path)
+
+    def _record_pending_delete(self, api_base: str, session_id: str) -> None:
+        # Store only non-secret identifiers; never persist api_key or proxy URLs.
+        with _B302_PENDING_LOCK:
+            items = [
+                item
+                for item in self._read_pending_deletes()
+                if not (item["api_base"] == api_base and item["session_id"] == session_id)
+            ]
+            items.append({"api_base": api_base, "session_id": session_id})
+            self._write_pending_deletes(items[-_B302_PENDING_MAX:])
+
+    def _delete_session_request(self, api_base: str, session_id: str, timeout_seconds: float) -> tuple[bool, str]:
+        delete_flag = "1" if bool(self.driver_config.get("delete_session_after_run", True)) else "0"
+        try:
+            resp = curl_requests.request(  # pyright: ignore[reportArgumentType]
+                "DELETE",
+                f"{api_base}/api/v1/sessions/{session_id}?delete={delete_flag}",
+                headers=self._headers(),
+                timeout=timeout_seconds,
+            )
+            status = int(resp.status_code or 0)
+            if status < 400 or status == 404:
+                return True, "ok"
+            return False, f"http_{status}"
+        except (curl_requests.RequestsError, OSError, RuntimeError, ValueError) as exc:
+            return False, type(exc).__name__
+
+    def _retry_pending_deletes(self, limit: int = 2) -> None:
+        """Best-effort retry of at most ``limit`` stale DELETEs for this API host."""
+        with _B302_PENDING_LOCK:
+            pending = [item for item in self._read_pending_deletes() if item["api_base"] == self.api_base][
+                : max(0, int(limit))
+            ]
+        if not pending:
+            return
+        done: set[tuple[str, str]] = set()
+        for item in pending:
+            ok, _detail = self._delete_session_request(
+                item["api_base"], item["session_id"], _B302_PENDING_RETRY_TIMEOUT_SECONDS
+            )
+            if ok:
+                done.add((item["api_base"], item["session_id"]))
+        if done:
+            with _B302_PENDING_LOCK:
+                remaining = [
+                    item for item in self._read_pending_deletes() if (item["api_base"], item["session_id"]) not in done
+                ]
+                self._write_pending_deletes(remaining)
+
+    def __enter__(self):
+        from playwright.sync_api import Error as PlaywrightError
+
+        self.api_base = str(self.driver_config.get("api_base") or "https://app.browser302.com").rstrip("/")
+        self.api_key = _require(self.driver_config.get("api_key"), "browser302_api_key_missing")
+        self._retry_pending_deletes()
+        cdp_url = self._create_cloud_session(self._build_create_payload())
+        try:
+            self._start_playwright()
+            assert self._playwright is not None
+            # Never log cdp_url: Browser302 embeds the API key in its WSS path.
+            browser = self._playwright.chromium.connect_over_cdp(cdp_url, timeout=self.timeout_ms)
+            self._adopt_browser(browser)
+        except (PlaywrightError, OSError, RuntimeError) as exc:
+            self.close()
+            if isinstance(exc, BrowserRegistrationError):
+                raise
+            raise BrowserRegistrationError("browser302_connect_failed", type(exc).__name__) from exc
+        logger.info(
+            "Browser302 cloud session ready (%s); manual takeover URL: %s",
+            self.session_id,
+            self.owner_takeover_url or "unavailable",
+        )
+        return self
+
+    def close(self) -> None:
+        keep_open = bool(self.driver_config.get("keep_browser_open", False))
+        self._close_connection(keep_browser_open=keep_open)
+        session_id = self.session_id
+        self.session_id = ""
+        if not session_id or not self.api_base or not self.api_key or keep_open:
+            return
+        ok, detail = self._delete_session_request(self.api_base, session_id, _B302_DELETE_TIMEOUT_SECONDS)
+        if not ok:
+            logger.warning("Browser302 cloud session delete failed (%s): %s", session_id, detail)
+            self._record_pending_delete(self.api_base, session_id)

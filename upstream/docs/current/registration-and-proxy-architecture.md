@@ -26,7 +26,7 @@
 | 代理单一范式 | `sms_tool/proxy/entry.py` | 解析 / 重建凭据 / 地区重定 / 会话轮换 |
 | 代理路由 | `sms_tool/proxy/routing.py` | 按 lane 选池 + 单向回退 |
 | 指纹池（协议路径） | `sms_tool/transport/fingerprint_pool.py` | `ProtocolEnvironmentProfile` + `FingerprintPool` 单例 |
-| 指纹池（浏览器路径） | `sms_tool/browser/fingerprint_pool.py` | 7 硬件档案 + 出口地理对齐（4 个浏览器驱动共享） |
+| 指纹池（浏览器路径） | `sms_tool/browser/fingerprint_pool.py` | 7 硬件档案 + 出口地理对齐（5 个浏览器驱动共享，browser302 跳过本地进程池） |
 | 浏览器进程池 | `sms_tool/browser/pool.py` | 常驻进程池（支持池化的浏览器驱动共享，非每驱动独立） |
 | 桌面调用 | `sms_tool/desktop/ipc.py` + `SmsWorkbench/` | v2 IPC 信封，Python 子进程执行 |
 
@@ -46,10 +46,10 @@ class RegistrationDriver(str, Enum):
 ```
 
 > `adspower` 已于 2026-09-09 移除（前后端模块、配置、CLI/UI 选项同步删除）。
-> 现存 4 个浏览器驱动：playwright / camoucat / cloak / roxy。
+> 现存 5 个浏览器驱动：playwright / camoucat / cloak / roxy / browser302。
 
-关键切分在 `BROWSER_REGISTRATION_DRIVERS`（`kernel/driver_env.py:112`）—— 除 `protocol` 之外的全部成员。
-`normalize_registration_driver()`（`kernel/driver_env.py:121`）负责把 `None` / 字符串 / 配置值归一化，**默认落回 `protocol`**。
+关键切分在 `BROWSER_REGISTRATION_DRIVERS`（`kernel/driver_env.py:124`）—— 除 `protocol` 之外的全部成员。
+`normalize_registration_driver()`（`kernel/driver_env.py:133`）负责把 `None` / 字符串 / 配置值归一化，**默认落回 `protocol`**。
 
 ### 两条路径的异同
 
@@ -89,8 +89,8 @@ class RegistrationDriver(str, Enum):
 Sentinel 不是纯 Python 简化实现，而是通过进程内纯 Rust `cdylib`（`native/sentinel_vm/`，编译产出 `sms_tool/sentinel/runtime/sentinel_vm.dll`，零 Node.js 依赖）执行完整 PoW / Turnstile `dx` / Session Observer `so` 证明：
 
 - 后端选择：环境变量 `OPENAI_SENTINEL_BACKEND`（在 `sms_tool/sentinel/client.py:59` 读取，默认 `node_runner`），对应 `config.example.json` 的 `sentinel_backend: "node_runner"`（保留历史配置名，实际经 `sms_tool/sentinel/native_ffi.py` / `runner.py` 走进程内 Rust FFI，SHA-256 由 `sms_tool/sentinel/bundle.py` 与 `scripts/sentinel_asset_guard.py` 锁定）。
-- **线程安全缓存**：`_get_cached_sentinel()`（`registration/sentinel_tokens.py:94`）/ `_save_sentinel_cache()`（`registration/sentinel_tokens.py:112`）带锁，调用方保留 single-flight 填充语义。
-- **DID 一致性**：`_sentinel_device_id()`（`registration/sentinel_tokens.py:839`）+ `assert_sentinel_device_id()`（`registration/sentinel_tokens.py:201`）保证同一账号的 Sentinel DID 恒定；跨账号绝不共享。
+- **线程安全缓存**：`_get_cached_sentinel()`（`registration/sentinel_tokens.py:95`）/ `_save_sentinel_cache()`（`registration/sentinel_tokens.py:113`）带锁，调用方保留 single-flight 填充语义。
+- **DID 一致性**：`_sentinel_device_id()`（`registration/sentinel_tokens.py:849`）+ `assert_sentinel_device_id()`（`registration/sentinel_tokens.py:202`）保证同一账号的 Sentinel DID 恒定；跨账号绝不共享。
 - **并发边界**：每个账号独立 Sentinel 事务与 `oai-did`，batch worker 不把 token 回写共享池；`sentinel_max_concurrency` 默认 2（上限 4）。`tests/registration/test_sentinel_runner.py` 已验证 Rust FFI runner 可**离线**执行。
 
 ---
@@ -102,6 +102,7 @@ Sentinel 不是纯 Python 简化实现，而是通过进程内纯 Rust `cdylib`�
 - `registration_outcome._probe_registration_access_token`（经 `registration/orchestrator.py` 门面暴露）做**多轮稳定性探测**，`--target-at200` 即以稳定 200 成功数作为目标；`registration/warmup.py` 复用该热连接顺带完成 `accounts/check`、Plus 与 Team `check_coupon` 预取（经 `AccountSessionModel.safe_snapshot()` 写入 `accounts.raw_json` 供入库后零网络开销复用）及单模板旋转池的 `cdn-cgi/trace` 真实 `exit_ip` 回填，且单账号成功落库仅向 `registration_audit` 写一行 `active` 记录。
 - **可恢复检查点**：post-create AT 探测前写原子 checkpoint，transport-unknown 的探测可 resume，不会重放账号创建。
 - 每个账号保留一个 proxy-bound HTTP session；只有被归类为网络/鉴权态的重试才会新建 session 并换新鲜代理出口。
+- **浏览器 TOTP 激活后的 AT 刷新（全链路云页面内完成）**：激活 MFA 会使激活前签发的 OAuth AT 被服务端吊销（401 `token_revoked`），而旧 NextAuth Cookie 读 `/api/auth/session` 只会回显缓存的旧 token。因此浏览器流程在 `totp_enroll` 拿到非空 `totp_secret` 后，先在邮箱做 pre-OTP baseline snapshot（避免 Remail 的 90s issuer grace 把注册阶段旧 OTP 当成登录码），再在已连接的云浏览器内清 Cookie、重新进入登录页并完成邮箱 OTP + TOTP 验证，通过页面内 `fetch('/api/auth/session')` 拉取新 AT，并在页内 `backend-api` 实测 HTTP 200；拒绝与旧 AT 相同的回显。整条重新登录不再走本机 `curl`/`relogin_chatgpt_email_account`。验证通过才整套覆盖 `access_token` / `auth_session` / `cookie_header`；失败不影响注册成功结果，仅在 `registration_warning` 追加 `twofa_post_token_refresh_failed` 并记录 token-free 页面诊断。
 - `http_client` 持有每会话 403/429 熔断；HTTP 429 单独归类为 `rate_limit`，不立即重试，首个 429 打开进程内认证流冷却电路，阻止同批次等待账号继续冲击上游。
 
 ---
@@ -143,7 +144,7 @@ Sentinel 不是纯 Python 简化实现，而是通过进程内纯 Rust `cdylib`�
   - **rola**：username `..._<sid>-country-XX`。地区标签是 `country`，`_REGION_TAG` 必须包含它，否则重定与会话轮换对它**静默 no-op**；`_ROLA_SID_RE` 用 lookbehind 取 `_` 与 `-country-XX` 之间的 sid。国家码**大小写不敏感**（实测 `country-US` 拿到 US 出口），重定后会被规范成大写。
   - **Oxylabs**：username `customer-<user>-cc-XX[-sessid-<id>]`。国家标签是 `cc`；`infer_region` 的 `_INFER_USER_REGION_RE` 与 Rust `normalize_proxy_url` 同步接受 `region|geo|country|cc`，否则 `-cc-jp` 的 `cc` 会被尾回退读成国家码 `CC`。`retarget_region` / `rotate_session` 仍不识别 `cc-`（no-op），改地区需手改用户名。
   - **Kookeey**：password `BASE-CC-SESSION-TTL`，TTL 单位 `\d+[smhd]` 超集
-- **选池**：`load_proxy_pool()`（`proxy/entry.py:812`）/ `choose_proxy_entry()`（`proxy/entry.py:867`）。
+- **选池**：`load_proxy_pool()`（`proxy/entry.py:831`）/ `choose_proxy_entry()`（`proxy/entry.py:886`）。
 - **脱敏**：`masked` 去除凭据，日志/报告只显示脱敏串。
 - **池形态约束（以 `proxy.json` 为准）**：
   🔴 **2026-09-22 现状：单地区 VN、lajiao 10 条。** `proxy.registration` /
@@ -194,7 +195,7 @@ Sentinel 不是纯 Python 简化实现，而是通过进程内纯 Rust `cdylib`�
 | `protocol` | `FingerprintPool`（`transport/fingerprint_pool.py:121`） | `shared_fingerprint_pool(config)`（`transport/fingerprint_pool.py:328`） | TLS/UA 档案 `ProtocolEnvironmentProfile`（`transport/fingerprint_pool.py:37`） | `next(proxy)`（`transport/fingerprint_pool.py:249`）按 `_GEO_PROFILES`（`transport/auth_headers.py:313`）覆盖 locale/timezone |
 | `browser_*`（4 个） | `BrowserProfilePool`（`browser/fingerprint_pool.py:258`） | `shared_browser_profile_pool(config)`（`browser/fingerprint_pool.py:297`），经 `select_browser_profile(...)`（`browser/fingerprint_pool.py:611`）取档 | 7 个内置桌面硬件档案 `BROWSER_PROFILE_POOL`（`browser/fingerprint_pool.py:159`） | `detect_proxy_exit_geo(proxy)`（`browser/fingerprint_pool.py:373`）经共享 `geo.resolver`（Cloudflare trace 优先）→ `BROWSER_LOCALE_PROFILES`（`browser/fingerprint_pool.py:140`，经 `COUNTRY_LOCALE_PROFILE_MAP` 把 `VN` 映射到 `vn`） |
 
-**核心结论**：浏览器路径的 7 个硬件档案是**进程级单例、被全部 4 个浏览器驱动共享**——playwright / camoucat / cloak / roxy 都走 `run_browser_registration`（`registration_drivers/browser_flow/orchestrator.py:70`）→ `_browser_session_scope`（`registration_drivers/browser_flow/flow_steps.py:160`）→ `select_browser_profile(_browser_geo, seed=device_id, config=config)`（`browser/fingerprint_pool.py:611`）取同一池。协议路径用独立的 `FingerprintPool`，两者**互不复用**。硬件档案只来自内置池；已退休的 `registration.browser_profile_pool` 会在配置校验时报错，不再制造“配置已生效”的假 Interface。
+**核心结论**：浏览器路径的 7 个硬件档案是**进程级单例、被全部 5 个浏览器驱动共享**——playwright / camoucat / cloak / roxy / browser302 都走 `run_browser_registration`（`registration_drivers/browser_flow/orchestrator.py:213`）→ `_browser_session_scope`（`registration_drivers/browser_flow/flow_steps.py:170`）→ `select_browser_profile(_browser_geo, seed=device_id, config=config)`（`browser/fingerprint_pool.py:611`）取同一池。协议路径用独立的 `FingerprintPool`，两者**互不复用**。硬件档案只来自内置池；已退休的 `registration.browser_profile_pool` 会在配置校验时报错，不再制造“配置已生效”的假 Interface。
 
 > **地区覆盖（2026-09-11）**：两侧都已收录 `VN`——协议路径 `_GEO_PROFILES["VN"]` = `Asia/Ho_Chi_Minh` / `vi-VN`；浏览器路径 `BROWSER_LOCALE_PROFILES["vn"]` + `COUNTRY_LOCALE_PROFILE_MAP["VN"] = "vn"`，并在 `TIMEZONE_NAME_BY_IANA` 补了 `Asia/Ho_Chi_Minh`。**未收录的国家不会报错，而是静默回退**：协议路径回退到"实测时区 + 档案原语言"，浏览器路径 `locale_profile_key_from_geo` 直接回退 `"us"`。因此**新增出口地区时必须同步补这三张表**，否则会出现"出口在 A 国、语言是 en-US"的隐性矛盾。
 
@@ -212,11 +213,11 @@ Sentinel 不是纯 Python 简化实现，而是通过进程内纯 Rust `cdylib`�
 `error:<Type>` 之一，随每次尝试的 `proxy_metadata` 落进 `result.proxy_audit.dynamic_generation`。
 在此之前「开关开了但一条也没生出来」和「开关没开」都只打一行日志、都回落静态池，跑完的批次看不出区别。
 
-### 7.3 浏览器进程池：跨驱动共享
+### 7.3 浏览器进程池：按 context 复用能力准入
 
-全部 4 个浏览器驱动共享同一个**常驻进程池**（`browser/pool.py`），非每驱动各开各的：
+只有声明了 `supports_context_reuse=True` 的驱动（当前为 `playwright`）进入**常驻进程池**（`browser/pool.py`）并在同代理槽位跨账号续建隔离 context；Camoucat / Cloak / Roxy / `browser302` 均直接走每会话独立生命周期，不进入本机进程池（Camoucat 的 `renew_account_context=None` 在池里只会退化成异常后重启）：
 
-- `PoolConfig`（`browser/pool.py:67`）：`max_concurrent`（默认 4）/ `max_uses_per_process`（默认 10）/ `recycle_on_error`（默认 true）/ `max_total_rss_mb`（默认 0 = 关闭）。
+- `PoolConfig`（`browser/pool.py:68`）：`max_concurrent`（默认 4）/ `max_uses_per_process`（默认 10）/ `recycle_on_error`（默认 true）/ `max_total_rss_mb`（默认 0 = 关闭）。
   **推荐值有实测依据（2026-10-21）**：一个 headless Chromium 进程树约 **478 MB**，四个约 **1.9 GB**（各 3 次重复）；Camoucat 是 Gecko、通常更重，因此推荐值按 `max_concurrent × 512 MB` 推导（默认 4 路 = **2048 MB**），写进 `config.example.json`。默认仍是 0（看门狗会回收**存活**的浏览器，对存量配置静默开启可能打断注册，需 canary），但池启动时会在关闭且并发 > 1 的情况下打一条带推荐值的 warning，`stats` 永远同时给出 `recommended_max_total_rss_mb`。
 - 内存看门狗：`max_total_rss_mb > 0` 时，每次取槽位前用 psutil 汇总当前进程所有子进程（浏览器 + renderer）的 RSS；超过上限就回收一个**空闲且最久未使用**的槽位，没有空闲槽位则回收当前槽位。它是回收触发器，不是硬性 kill；采样失败只降级为“本次不测量”。`stats` 在该开关开启时才返回 `rss_mb`。
 - config 键**故意叫 `registration.browser_process_pool`**（`config.json:293`），**不叫 `browser_pool`**——后者是 `proxy_routing` 里的代理别名，二者无关（`browser/pool.py:70` 注释明确）。
@@ -231,9 +232,10 @@ Sentinel 不是纯 Python 简化实现，而是通过进程内纯 Rust `cdylib`�
 | `roxy` | 浏览器（Roxy CDP） | `registration.drivers.roxy.api_base`=50000 / `api_token` / `workspace_id` / `project_id`（`:229`） |
 | `cloak` | 浏览器 | `registration.drivers.cloak.humanize` / `geoip` / `use_proxy` / `license_key`（`:243`） |
 | `camoucat` | 浏览器（默认 `registration.driver`） | `registration.drivers.camoucat.humanize` / `geoip` / `max_width` / `max_height` / `locale` / `timezone`（`:253`） |
+| `browser302` | 浏览器（云端容器 Stealth CDP） | `registration.drivers.browser302.api_key`（或环境变量 `BROWSER302_API_KEY`）/ `api_base` / `country` / `use_lane_proxy`（默认 true，把号槽代理以 `proxyUrl` 透传进云容器）/ `proxy_mode`（无号槽代理时用）/ `humanize_mode`（默认空不开 guard 刹车；仅允许 `guard`/`turbo`/`off`/空，拼错忽略并告警）/ `playwright_stealth`（默认 false 跳过 JS stealth 保留 C++ 原生指纹；true 用于 A/B 开回） |
 | 全部浏览器 | — | `registration.browser_process_pool`（`:293`）、`registration.browser_headless` / `browser_timeout_seconds` / `browser_locale` / `browser_timezone`（`:219`） |
 
-> 实战含义：改指纹/代理行为先判明驱动走协议池还是浏览器池——协议池改 `fingerprint_pool` + `_GEO_PROFILES`，浏览器池改 `browser_fingerprint_pool` 的 `BROWSER_PROFILE_POOL` / `BROWSER_LOCALE_PROFILES`，且改动影响**全部 4 个浏览器驱动**（单例共享）。代理出口严格按 lane 隔离，注册/邮箱/支付/健康四路互不复用同一 session。
+> 实战含义：改指纹/代理行为先判明驱动走协议池还是浏览器池——协议池改 `fingerprint_pool` + `_GEO_PROFILES`，浏览器池改 `browser_fingerprint_pool` 的 `BROWSER_PROFILE_POOL` / `BROWSER_LOCALE_PROFILES`，且改动影响**全部 5 个浏览器驱动**（单例共享）。`browser302` 为云端容器会话：每账号独立容器、结束自动 `DELETE` 回收，`ownerTakeoverUrl` 人工接管链接输出到运行日志（`cdpUrl` 内含密钥不落日志）。代理出口严格按 lane 隔离，注册/邮箱/支付/健康四路互不复用同一 session。
 
 ---
 
@@ -241,8 +243,13 @@ Sentinel 不是纯 Python 简化实现，而是通过进程内纯 Rust `cdylib`�
 
 注册真正开始前，先跑网络边界预检（在认领邮箱之前）：
 
-- `registration_network_preflight()`（`registration/preflight.py:471`）探测 chatgpt / auth / sentinel 边界，使用 `impersonate` 模拟。
+- `registration_network_preflight()`（`registration/preflight.py:488`）探测 chatgpt / auth / sentinel 边界，使用 `impersonate` 模拟。
 - `_resolve_proxy_scheme()`（`registration/preflight.py:170`）纠正被标错的 socks5↔http；并可用 `proxy_scheme_fallback=off` **钉死** scheme，避免运行时被自动回退到错误协议。
+- **云端浏览器跳过本机网络预检**：`remote_browser=True` 的驱动（当前 `browser302`）仍执行 API Key 凭据预检与 Sentinel 就绪检查，但跳过本机 `curl` 网络预检（本机出口与带宽不代表云端容器出口），且不会用本机探测结果裁剪 `args.proxy_pool`。
+- **预检参数可调**：`registration.preflight_max_consecutive_failures_per_host` 支持 `"auto"`（每主机有效上限取当前池中该主机的实际候选数，不写死条数；不写仍默认 `3`）；`registration.preflight_timeout_seconds` 控制单请求超时（默认 `8`，1–120s）；`registration.preflight_cache_ttl_seconds=0` 可关闭按去 session 网关合并的 singleflight 锁，避免同网关不同粘性 session 被串行排队。
+- **浏览器流程中的代理/geo 开销收敛**：初始 `goto` 遇到隧道失败（`ERR_TUNNEL_CONNECTION_FAILED` 等）或 Chromium 连接超时（`ERR_TIMED_OUT` / `ERR_CONNECTION_TIMED_OUT`）不在页面内换 `wait_until` 原地重试，直接结束本 attempt 换代理/云会话；启动前 geo 探测结果按去 session 的网关键做 5 分钟 memo（探测仍用真实代理串），避免每次随机 session 都重测 geo；`remote_browser` 驱动跳过本地进程池（不走本地槽位/RSS 逻辑）。页面国家探针通过导航读取同源 `/cdn-cgi/trace` 的 `loc=`（避开 CSP 跨域 `fetch` 与 `ipapi.co` CF 403）；非阻断 `diagnostic` 模式下若启动前 geo 已测到 `exit_country` 则直接复用不再二次导航，失败结果也不覆盖已有 `exit_country`。`remote_browser` 驱动同样计入 `fingerprint_country`。开 2FA 时绑前 AT 探针只跑单轮零间隔快检、跳过绑前长 dwell，把 HTTP 200 验证交给后 2FA 新 AT；认证 bootstrap 在拿到后 2FA 新 AT 后执行。导航跳转期的瞬时 `TargetClosedError` 心跳给 ~2–3s 宽限恢复窗口（普通非关闭类 DOM 异常仍直接放行），`select_live_page` 只在切换页面时才 `bring_to_front()`。
+- **云端驱动账号的优惠探针默认走 HTTP**：`browser_fetch_for_account` 对 `remote_browser` 驱动不预开云浏览器容器，直接返回 `None` 走协议 HTTP 探测，避免每个成功号额外冷启动一次云容器（~25s+）只为做一次 `accounts/check`。
+- **Browser302 网关热修后默认与清理（2026-12-25）**：默认跳过 `playwright-stealth` JS 注入（保留 C++ 原生指纹；`playwright_stealth: true` 可 A/B 开回）；页内轻量 data saver 过滤默认开启（只拦 `image`/`media`，受保护关键词永不拦；全局 `registration.browser_data_saver.enabled=false` 或 `BROWSER_DATA_SAVER=0` 可显式关闭）；静态资源 `route.fetch` 回源缓存对 browser302 默认关闭（`asset_cache_enabled=false`）——实测在 0-Runtime.enable 网关上 `route.fetch` 冷缓存拖慢 `goto`（~14s vs ~6–8s）且关闭时在途 fetch 抛 `TargetClosedError`，显式配置 `asset_cache_enabled=true` 仍可开启。AT 探针由外层稳定性策略单独管重试（内层不再 2×3 叠加），默认单次预算 15s（`at_probe_timeout_seconds` 显式配置优先）且 sleep 可取消。云会话 DELETE 超时收紧为 6s；失败时只把非敏感的 `(api_base, session_id)` 记入 `runtime/browser302_pending_deletes.json`（不含 key/代理），下次打开会话前最多顺手重试 2 条（各 4s 超时），成功即从队列移除。provider 创建失败中 `DYNAMIC_TRAFFIC_EXHAUSTED` 与 `http_400/401/402/403` 归为 `configuration`（不重试、retry_guard 不冷却邮箱），`http_429` 归为 `rate_limit` 冷却。浏览器 progress 额外记录 `browser_session_open` / `browser_navigate` / `browser_signup_ready` / `browser_email_fill` 细分子阶段标签（不触发门闩切换）。
 
 ---
 
@@ -266,15 +273,15 @@ WPF 桌面端（`SmsWorkbench/`）通过 `PythonBackendClient` 启动 `python -m
 | 符号 | 位置 | 作用 |
 | --- | --- | --- |
 | `RegistrationDriver` | `kernel/driver_env.py:38` | 驱动枚举 |
-| `BROWSER_REGISTRATION_DRIVERS` | `kernel/driver_env.py:112` | browser vs protocol 切分 |
-| `normalize_registration_driver` | `kernel/driver_env.py:121` | 归一化，默认 protocol |
+| `BROWSER_REGISTRATION_DRIVERS` | `kernel/driver_env.py:124` | browser vs protocol 切分 |
+| `normalize_registration_driver` | `kernel/driver_env.py:133` | 归一化，默认 protocol |
 | `BrowserRegistrationError` | `registration_drivers/base.py:30` | 浏览器层错误封装 |
 | `AUTH_FINGERPRINT_PROFILES` | `transport/auth_headers.py:81` | Chrome 124–152 / Firefox 133–155 / Safari 17–27 设备档案 |
 | `sentinel_fingerprint` | `transport/auth_headers.py:595` | 确定性指纹派生 |
 | `openai_auth_headers` | `transport/auth_headers.py:754` | `oai-*` 头注入 |
 | `OPENAI_SENTINEL_BACKEND` | `sentinel/client.py:59`（默认 `node_runner`） | Sentinel 后端选择 |
-| `_get_cached_sentinel` / `_save_sentinel_cache` | `registration/sentinel_tokens.py:94` / `:112` | 线程安全缓存 |
-| `_sentinel_device_id` / `assert_sentinel_device_id` | `registration/sentinel_tokens.py:839` / `:201` | DID 一致性 |
+| `_get_cached_sentinel` / `_save_sentinel_cache` | `registration/sentinel_tokens.py:95` / `:113` | 线程安全缓存 |
+| `_sentinel_device_id` / `assert_sentinel_device_id` | `registration/sentinel_tokens.py:849` / `:202` | DID 一致性 |
 | `proxy_pool_for` | `proxy/routing.py:124` | 按 lane 选池 + 单向回退 |
 | `select_operation_proxy` | `proxy/routing.py:312` | 从统一候选序列选择操作代理 |
 | `ProxyEntry` | `proxy/entry.py:100` | 规范代理模型 |
@@ -282,32 +289,51 @@ WPF 桌面端（`SmsWorkbench/`）通过 `PythonBackendClient` 启动 `python -m
 | `rebuild_proxy_credentials` | `proxy/entry.py:567` | 凭据重建 |
 | `retarget_region` | `proxy/entry.py:588` | 地区重定 |
 | `rotate_session` | `proxy/entry.py:636` | 会话轮换 |
-| `load_proxy_pool` / `choose_proxy_entry` | `proxy/entry.py:812` / `:867` | 选池 |
-| `registration_network_preflight` | `registration/preflight.py:471` | 边界探活 |
+| `load_proxy_pool` / `choose_proxy_entry` | `proxy/entry.py:831` / `:886` | 选池 |
+| `registration_network_preflight` | `registration/preflight.py:488` | 边界探活 |
 | `_resolve_proxy_scheme` | `registration/preflight.py:170` | socks5↔http 纠错 |
 | `shared_fingerprint_pool` | `transport/fingerprint_pool.py:428` | 协议路径指纹池单例 |
 | `FingerprintPool` / `ProtocolEnvironmentProfile` | `transport/fingerprint_pool.py:130` / `:39` | 协议路径 TLS/UA 档案 |
-| `shared_browser_profile_pool` | `browser/fingerprint_pool.py:293` | 浏览器路径内置指纹池单例 |
-| `select_browser_profile` | `browser/fingerprint_pool.py:610` | 取浏览器硬件档案（seed 稳定） |
-| `detect_proxy_exit_geo` | `browser/fingerprint_pool.py:369` | 穿透代理查出口地理 |
-| `BrowserProfilePool` / `BROWSER_PROFILE_POOL` | `browser/fingerprint_pool.py:254` / `:155` | 7 个内置桌面硬件档案（4 个浏览器驱动共享） |
-| `run_browser_registration` | `registration_drivers/browser_flow/orchestrator.py:70` | 4 浏览器驱动统一入口 |
-| `PoolConfig`（进程池） | `browser/pool.py:67` | `registration.browser_process_pool` 解析 |
+| `shared_browser_profile_pool` | `browser/fingerprint_pool.py:294` | 浏览器路径内置指纹池单例 |
+| `select_browser_profile` | `browser/fingerprint_pool.py:633` | 取浏览器硬件档案（seed 稳定） |
+| `detect_proxy_exit_geo` | `browser/fingerprint_pool.py:382` | 穿透代理查出口地理 |
+| `BrowserProfilePool` / `BROWSER_PROFILE_POOL` | `browser/fingerprint_pool.py:255` / `:156` | 7 个内置桌面硬件档案（5 个浏览器驱动共享） |
+| `run_browser_registration` | `registration_drivers/browser_flow/orchestrator.py:213` | 4 浏览器驱动统一入口 |
+| `PoolConfig`（进程池） | `browser/pool.py:68` | `registration.browser_process_pool` 解析 |
 
 ---
 
 *本文档与 `architecture.md` 互为补充：边界/归属看 `architecture.md`，运行时控制流看本文。两者冲突时以 `architecture.md` 的边界规则为准。*
 
 
-## Local proxy bridge engines (D6 follow-up)
+## Local proxy bridge engines (native-only since 2026-12-24)
 
-`sms_tool/proxy/bridge_native.py` owns the native `proxy-pool-rs` plumbing
-(binary discovery, stdin config payload via `build_native_payload`, process
-spawn/`READY` parsing, and `/traffic` snapshot parsing); `sms_tool/proxy/bridge.py`
-keeps the Python asyncio SOCKS5 relay and re-exports the native helpers for
-historical imports/patches. `engine=auto` selects the native Tokio binary
-whenever it is built — `http://`, `https://` (TLS-to-proxy upstreams and hops,
-landed 2026-12-20 with native-tls) and `socks5://` upstreams all route through
-it. The Python relay is the fallback engine only (`engine=python` or a missing
-binary); `ProtocolProxyPoolBridge` no longer skips `https://` upstreams, so a
-batch pool can pin every slot including TLS-to-proxy entries.
+The Python `asyncio` relay in the local bridge module, the Python pool server
+module (`proxy/pool`), and its 1,308-line unit test module have been
+removed; `LocalProxyBridge` and `scripts/start_proxy_pool.py` now run **only**
+on the native `proxy-pool-rs` Tokio binary:
+
+* `sms_tool/proxy/bridge_native.py` owns the native `proxy-pool-rs` plumbing
+  (binary discovery, stdin config payload via `build_native_payload`, process
+  spawn/`READY` parsing, and `/traffic` snapshot parsing).
+  `sms_tool/proxy/bridge.py` (`LocalProxyBridge` 1,165 → ~630 file lines) drives
+  the native child process for both sync and async (`async_start`/`async_stop`
+  via `asyncio.to_thread`) lifecycles and re-exports the native helpers for
+  historical imports/patches. `http://`, `https://` (TLS-to-proxy) and
+  `socks5://` upstreams and `hop_proxy` hops all route through it.
+* **Missing binary is a loud error, not a fallback.** `_select_native_binary()`
+  raises `RuntimeError` naming the `cargo build --release --manifest-path
+  native/proxy_pool_rs/Cargo.toml` build command when the binary is absent.
+  The legacy `engine="python"` argument and `GPT_PROXY_BRIDGE_ENGINE=python`
+  are normalized to `"auto"` (native); `start_proxy_pool.py --engine` accepts
+  only `auto` and `rust`.
+* **CI builds the binary before pytest.** `.github/workflows/ci.yml` runs
+  `cargo build --release --manifest-path native/proxy_pool_rs/Cargo.toml` in the
+  `test` job immediately before `pytest --collect-only`, and the later
+  `cargo test` for the crate reuses the compiled dependencies.
+* **Tests cover the native binary and script helpers.** End-to-end two-hop,
+  blocking, `/traffic` snapshot and per-slot `pin-<idx>` behaviour are pinned in
+  `tests/proxy/test_proxy_bridge.py` and
+  `tests/registration/test_browser_data_saver.py`; script config/payload helpers
+  are pinned in `tests/proxy/test_proxy_pool_script.py`. `ProtocolProxyPoolBridge`
+  is likewise native-only.

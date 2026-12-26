@@ -19,7 +19,7 @@ from .concurrency import (
 )
 from ..kernel.cross_process_gate import cross_process_write_lock
 from ..kernel.sanitizer import sanitize as _sanitize, sanitize_text as _sanitize_text
-from ..kernel.sanitizer import account_reference
+from ..kernel.sanitizer import account_reference, mask_account
 from ..kernel.native_loader import load_native_module
 from .policy import registration_retry_decision
 from ..observability.telemetry import correlation_fields, current_run_id
@@ -75,16 +75,22 @@ class RegistrationProgress:
         self.stage("started")
 
     def enter_stage_gate(self, name: str) -> float:
-        """Take the concurrency gate for ``name``, releasing the previous one.
+        """Take the concurrency gate for ``name`` when the gate group changes.
+
+        Unmapped progress labels (``access_token_stability_wait``, ``auth_flow_retry``)
+        are not gate transitions: they keep the active lease instead of dropping
+        it and re-acquiring it later. On a real group change the previous lease
+        is released *before* blocking on the next group.
 
         Returns the queue wait in milliseconds so callers can report it.
         """
         next_group = registration_stage_group(name)
-        if self._lease is not None and self._lease.group == next_group:
+        if not next_group or (self._lease is not None and self._lease.group == next_group):
             return 0.0
-        previous, self._lease = self._lease, acquire_registration_stage(name)
+        previous, self._lease = self._lease, None
         if previous is not None:
             previous.release()
+        self._lease = acquire_registration_stage(name)
         return self._lease.waited_ms if self._lease is not None else 0.0
 
     def release_stage_gate(self) -> None:
@@ -162,6 +168,7 @@ class RegistrationProgress:
                     "domain": "registration",
                     "run_id": self.run_id,
                     "account_ref": self.account_ref,
+                    "email_masked": mask_account(self.email),
                     **event,
                 }
             )
@@ -180,16 +187,71 @@ class RegistrationProgress:
             "events": list(self.events),
         }
 
-    def persist(self, result: dict[str, Any] | None, error: str = "") -> None:
-        success = bool((result or {}).get("success"))
-        cancelled = (
-            str((result or {}).get("registration_state") or "").lower() == "cancelled"
-            or str((result or {}).get("error") or "").lower() == "registration_cancelled"
+    def _progress_row(
+        self,
+        result: dict[str, Any] | None,
+        *,
+        success: bool,
+        final_error: str,
+        failure_class: str,
+    ) -> dict[str, Any]:
+        """Build the sanitized progress row for one finished run."""
+        from .result import safe_device_identity, safe_fingerprint_geo_audit, safe_proxy_audit
+
+        data = result or {}
+        retry_decision = registration_retry_decision(final_error, failure_class=failure_class)
+        proxy_audit = safe_proxy_audit(data.get("proxy_audit"))
+        fingerprint_geo_audit = safe_fingerprint_geo_audit(data.get("fingerprint_geo_audit"))
+        pool_index = -1
+        _raw_pool_index = proxy_audit.get("pool_index")
+        try:
+            # ``get`` is typed ``Any | None``; ``int(None)`` raised TypeError and
+            # hit the handler, so short-circuiting to -1 is behaviour-preserving
+            # and states the ``ConvertibleToInt`` contract explicitly.
+            pool_index = -1 if _raw_pool_index is None else int(_raw_pool_index)
+        except (TypeError, ValueError):
+            pool_index = -1
+        return _sanitize(
+            {
+                **correlation_fields(),
+                "progress_schema_version": _PROGRESS_SCHEMA_VERSION,
+                "run_id": self.run_id,
+                "account_ref": account_reference(self.email or str(data.get("email") or "")),
+                "batch_id": str(data.get("batch_id") or self.batch_id),
+                "attempt": int(data.get("registration_attempts") or self.attempt),
+                "success": success,
+                "error": final_error,
+                "failure_class": failure_class,
+                "retryable": bool(data.get("retryable", not success and retry_decision.retryable)),
+                "future_batch_eligible": bool(
+                    data.get("future_batch_eligible", not success and retry_decision.future_batch_eligible)
+                ),
+                "retry_disposition": str(
+                    data.get("retry_disposition") or ("" if success else retry_decision.guard_action)
+                )[:40],
+                "registration_state": str(data.get("registration_state") or "")[:40],
+                "registration_driver": str(data.get("registration_driver") or self.driver or "unknown")[:32],
+                "proxy_pool_index": pool_index,
+                "proxy_audit": proxy_audit,
+                "fingerprint_geo_audit": fingerprint_geo_audit,
+                "device_identity": safe_device_identity(data.get("device_identity")),
+                "started_at": self.started_at,
+                "finished_at": int(time.time()),
+                "last_stage": self.last_stage,
+                "events": self.events,
+            }
         )
-        final_error = _sanitize_text(error or (result or {}).get("error") or "")[:300]
+
+    def persist(self, result: dict[str, Any] | None, error: str = "") -> None:
+        data = result or {}
+        success = bool(data.get("success"))
+        cancelled = (
+            str(data.get("registration_state") or "").lower() == "cancelled"
+            or str(data.get("error") or "").lower() == "registration_cancelled"
+        )
+        final_error = _sanitize_text(error or data.get("error") or "")[:300]
         failure_class = str(
-            (result or {}).get("failure_class")
-            or ("" if success else registration_retry_decision(final_error).failure_class)
+            data.get("failure_class") or ("" if success else registration_retry_decision(final_error).failure_class)
         )[:80]
         terminal_stage = "completed" if success else "cancelled" if cancelled else "failed"
         terminal_status = "success" if success else "cancelled" if cancelled else "failed"
@@ -206,59 +268,16 @@ class RegistrationProgress:
             now_mono = time.monotonic()
             self.events[-1]["duration_ms"] = int(max(0.0, now_mono - self._stage_started_monotonic) * 1000)
             self.events[-1]["finished_at"] = int(time.time())
-        from .result import safe_device_identity, safe_fingerprint_geo_audit, safe_proxy_audit
-
-        proxy_audit = safe_proxy_audit((result or {}).get("proxy_audit"))
-        fingerprint_geo_audit = safe_fingerprint_geo_audit((result or {}).get("fingerprint_geo_audit"))
-        pool_index = -1
-        _raw_pool_index = proxy_audit.get("pool_index")
-        try:
-            # ``get`` is typed ``Any | None``; ``int(None)`` raised TypeError and
-            # hit the handler, so short-circuiting to -1 is behaviour-preserving
-            # and states the ``ConvertibleToInt`` contract explicitly.
-            pool_index = -1 if _raw_pool_index is None else int(_raw_pool_index)
-        except (TypeError, ValueError):
-            pool_index = -1
-        row = _sanitize(
-            {
-                **correlation_fields(),
-                "progress_schema_version": _PROGRESS_SCHEMA_VERSION,
-                "run_id": self.run_id,
-                "account_ref": account_reference(self.email or str((result or {}).get("email") or "")),
-                "batch_id": str((result or {}).get("batch_id") or self.batch_id),
-                "attempt": int((result or {}).get("registration_attempts") or self.attempt),
-                "success": success,
-                "error": final_error,
-                "failure_class": failure_class,
-                "retryable": bool(
-                    (result or {}).get("retryable", not success and registration_retry_decision(final_error).retryable)
-                ),
-                "future_batch_eligible": bool(
-                    (result or {}).get(
-                        "future_batch_eligible",
-                        not success and registration_retry_decision(final_error).future_batch_eligible,
-                    )
-                ),
-                "retry_disposition": str(
-                    (result or {}).get("retry_disposition")
-                    or ("" if success else registration_retry_decision(final_error).guard_action)
-                )[:40],
-                "registration_state": str((result or {}).get("registration_state") or "")[:40],
-                "registration_driver": str((result or {}).get("registration_driver") or self.driver or "unknown")[:32],
-                "proxy_pool_index": pool_index,
-                "proxy_audit": proxy_audit,
-                "fingerprint_geo_audit": fingerprint_geo_audit,
-                "device_identity": safe_device_identity((result or {}).get("device_identity")),
-                "started_at": self.started_at,
-                "finished_at": int(time.time()),
-                "last_stage": self.last_stage,
-                "events": self.events,
-            }
+        row = self._progress_row(
+            result,
+            success=success,
+            final_error=final_error,
+            failure_class=failure_class,
         )
         # Failure rows carry the token-free browser diagnostics (URL shape +
         # DOM landmark counts) so post-OTP page states are debuggable from the
         # progress log alone instead of only an error code.
-        diagnostics = (result or {}).get("browser_diagnostics")
+        diagnostics = data.get("browser_diagnostics")
         if not success and isinstance(diagnostics, dict) and diagnostics:
             row["browser_diagnostics"] = diagnostics
         path = runtime_file(CFG, "registration_progress.jsonl")

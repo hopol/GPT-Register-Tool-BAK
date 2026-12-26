@@ -228,8 +228,15 @@ def record_mailbox_purchase_for_reclaim(
 ) -> str:
     """Keep a paid mailbox reusable in ``runtime/mailbox_reclaim.txt`` (never raises)."""
     try:
-        from ..mailbox.reclaim import STATUS_RECORDED, record_reclaimable_mailbox
+        from ..mailbox.reclaim import STATUS_RECORDED, STATUS_SKIPPED_EXHAUSTED, record_reclaimable_mailbox
 
+        # A dead-end verdict means the address is spent (``password_claimed_unfinished``,
+        # ``user_already_exists``, ...); a reclaim line would tell the operator it can
+        # be retried for free while the retry guard refuses it.
+        if error or failure_class:
+            decision = registration_retry_decision(str(error or ""), failure_class=str(failure_class or ""))
+            if decision.guard_action == "dead_end":
+                return STATUS_SKIPPED_EXHAUSTED
         status = record_reclaimable_mailbox(
             mailbox,
             failure_class=str(failure_class or ""),
@@ -355,7 +362,12 @@ def build_registration_result(
         result.update(extra)
     result["proxy_audit"] = safe_proxy_audit(result.get("proxy_audit"))
     attach_fingerprint_geo_audit(result, result.get("fingerprint_geo_audit"))
-    decision = registration_retry_decision(result.get("error"))
+    # A driver may pin ``failure_class`` (``network``/``auth_state``) for raw
+    # Playwright errors the text classifier cannot recognize, e.g.
+    # ``net::ERR_TIMED_OUT`` or ``browser_session_context_closed``.  The retry
+    # decision must read the same class the result advertises.
+    pinned_failure_class = "" if success else str(result.get("failure_class") or "").strip().lower()
+    decision = registration_retry_decision(result.get("error"), failure_class=pinned_failure_class)
     result.setdefault("failure_class", "" if success else decision.failure_class)
     result.setdefault("retryable", not success and decision.retryable)
     result.setdefault("future_batch_eligible", not success and decision.future_batch_eligible)

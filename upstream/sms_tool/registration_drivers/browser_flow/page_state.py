@@ -24,8 +24,8 @@ def _raise_if_registration_cancelled() -> None:
         raise BrowserRegistrationError("registration_cancelled")
 
 
-def _manual_challenge(page) -> bool:
-    text = dom_fields._body_text(page)
+def _manual_challenge(page, body_text: str | None = None) -> bool:
+    text = dom_fields._body_text(page) if body_text is None else body_text
     markers = (
         "verify you are human",
         "captcha",
@@ -59,11 +59,14 @@ def _ensure_signup_page_ready(page, *, timeout_seconds: int = 45, config: Mappin
         return
     deadline = time.monotonic() + max(5, int(timeout_seconds or 45))
     selector = dom_fields.EDITABLE_EMAIL_SELECTOR
+    all_selector = ", ".join(dom_fields.EMAIL_SELECTORS)
+    not_editable_since: float | None = None
     while time.monotonic() < deadline:
         _raise_if_registration_cancelled()
-        if dom_fields._hard_proxy_block(page):
+        body_text = dom_fields._body_text(page)
+        if dom_fields._hard_proxy_block(page, body_text):
             raise BrowserRegistrationError("browser_proxy_blocked")
-        if _manual_challenge(page):
+        if _manual_challenge(page, body_text):
             if not _wait_for_challenge_clear(
                 page,
                 max_wait_seconds=min(30, max(1, int(deadline - time.monotonic()))),
@@ -74,21 +77,42 @@ def _ensure_signup_page_ready(page, *, timeout_seconds: int = 45, config: Mappin
             field = page.locator(selector).first
             if field.is_visible() and field.is_editable():
                 return
+            any_field = page.locator(all_selector).first
+            if any_field.is_visible():
+                if not_editable_since is None:
+                    not_editable_since = time.monotonic()
+            else:
+                not_editable_since = None
         except Exception as exc:
             _LOGGER.debug("browser page state probe ignored: %s", exc)
+        # A locked/disabled prefill control rarely becomes editable after ~10s;
+        # break early instead of burning the full 30-45s navigation timeout.
+        if not_editable_since is not None and time.monotonic() - not_editable_since >= 10.0:
+            break
         # P3: randomize the settle interval so every account in a batch does
         # not share one identical timing signature.
         _settle = humanize_delay("page_settle", config=config, sleep=False)
         try:
-            page.wait_for_timeout(int(_settle * 1000))
+            page.wait_for_timeout(int(min(_settle, 1.2) * 1000))
         except Exception:
-            time.sleep(_settle)
+            time.sleep(min(_settle, 1.2))
     if dom_fields._hard_proxy_block(page):
         raise BrowserRegistrationError("browser_proxy_blocked")
     if _manual_challenge(page):
         raise BrowserRegistrationError("manual_challenge_required")
     try:
-        if page.locator(", ".join(dom_fields.EMAIL_SELECTORS)).first.is_visible():
+        if page.locator(all_selector).first.is_visible():
+            url_info = urlsplit(str(page.url or ""))
+            field = page.locator(all_selector).first
+            disabled = field.get_attribute("disabled")
+            readonly = field.get_attribute("readonly")
+            _LOGGER.warning(
+                "email input visible but not editable at %s%s (disabled=%s readonly=%s); failing early",
+                url_info.hostname or "",
+                url_info.path or "",
+                disabled is not None,
+                readonly is not None,
+            )
             raise BrowserRegistrationError("browser_email_field_not_editable")
     except BrowserRegistrationError:
         raise
@@ -133,7 +157,7 @@ _QUICK_AUTH_STATE_JS = r"""() => {
           const profile = inputs.some(el => /(^|\s)(name|fullname|full_name|firstname|lastname|age|birth|birthday|birthdate|year|month|day)(\s|$)/.test(attrs(el)))
             || !!document.querySelector('[role=spinbutton][data-type],.react-aria-Select,[data-testid="hidden-select-container"] select');
           const body = String(document.body?.innerText || '').toLowerCase().slice(0, 3000);
-          const challenge = /verify you are human|captcha|security challenge|checking your browser|just a moment|安全验证|人机验证/.test(body)
+          const challenge = /verify you are human|captcha|security challenge|unusual activity|checking your browser|just a moment|performing security verification|验证您是真人|安全验证|人机验证/.test(body)
             || !!document.querySelector('iframe[src*="challenge"],iframe[src*="captcha"],iframe[src*="turnstile"],iframe[src*="challenges.cloudflare.com"],[class*="cf-chl"],[id*="turnstile"]');
           return {
             url: location.href, challenge, otp, profile,
@@ -299,7 +323,10 @@ def _wait_for_registration_state(
                 return "identity_provider"
         except Exception as exc:
             _LOGGER.debug("browser page state probe ignored: %s", exc)
-        if dom_fields._first_visible(page, ("input[type='password']", "input[name='password']")) is not None:
+        if (
+            dom_fields._first_visible(page, ("input[type='password']", "input[name='password']"), timeout_ms=250)
+            is not None
+        ):
             return "password"
         if dom_fields._otp_fields(page) is not None and not wait_for_otp_transition:
             return "otp"
@@ -316,6 +343,7 @@ def _wait_for_registration_state(
                     "[role='spinbutton'][data-type]",
                     "[data-testid='hidden-select-container'] select",
                 ),
+                timeout_ms=250,
             )
             is not None
         ):

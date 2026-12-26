@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import os
 import random
@@ -13,12 +15,26 @@ from ...accounts.account_liveness import CODEX_USAGE_URL, account_chatgpt_id, qu
 from ...kernel.native_loader import load_native_module
 from ..base import BrowserRegistrationError
 from ..browser_session import PlaywrightBrowserSession
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
 
 logger = logging.getLogger(__name__)
+
+
+def jwt_iat(token: Any) -> float:
+    """Return the ``iat`` claim of a JWT access token, or 0.0 when undecodable."""
+    parts = str(token or "").split(".")
+    if len(parts) != 3:
+        return 0.0
+    try:
+        raw = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
+        return float(payload.get("iat") or 0.0) if isinstance(payload, dict) else 0.0
+    except (ValueError, TypeError, KeyError, UnicodeDecodeError):
+        return 0.0
+
 
 _NATIVE_BROWSER_FLOW_SESSION = load_native_module(
     "sms-registration-rs",
@@ -28,7 +44,9 @@ _NATIVE_BROWSER_FLOW_SESSION = load_native_module(
 _NATIVE_BROWSER_FAILURE_CLASS = getattr(_NATIVE_BROWSER_FLOW_SESSION, "_browser_failure_class", None)
 
 
-def _browser_access_token_probe(browser: Any, account: Mapping[str, Any], *, timeout: int = 30) -> dict[str, Any]:
+def _browser_access_token_probe(
+    browser: Any, account: Mapping[str, Any], *, timeout: int = 30, retries: int = 1
+) -> dict[str, Any]:
     """Probe usage through the connected browser's own network exit.
 
     Cloud browser providers can terminate traffic in a different country than
@@ -59,7 +77,7 @@ def _browser_access_token_probe(browser: Any, account: Mapping[str, Any], *, tim
     if account_id:
         headers["Chatgpt-Account-Id"] = account_id
     last_exc: Exception | None = None
-    for attempt in range(2):
+    for attempt in range(max(0, int(retries)) + 1):
         if attempt:
             # A transport exception (navigation race, transiently closed
             # context) is recoverable; an HTTP answer is not, so only
@@ -131,17 +149,132 @@ def _probe_error_text(exc: Exception | None, token: str) -> str:
     return message[:300]
 
 
-def _session_payload(
-    session: PlaywrightBrowserSession,
+def _fetch_session_endpoint(session, session_url: str, timeout_ms: int):
+    """GET the session endpoint, tolerating adapters with fewer keyword arguments."""
+    try:
+        return session.fetch_json(session_url, timeout_ms=timeout_ms, context_timeout_ms=timeout_ms)
+    except TypeError as exc:
+        if "context_timeout_ms" in str(exc):
+            try:
+                return session.fetch_json(session_url, timeout_ms=timeout_ms)
+            except TypeError as inner:
+                if "timeout_ms" not in str(inner):
+                    raise
+                return session.fetch_json(session_url)
+        if "timeout_ms" not in str(exc):
+            raise
+        return session.fetch_json(session_url)
+
+
+_IN_PAGE_SESSION_JS = """async ({url, timeoutMs}) => {
+                  const controller = new AbortController();
+                  const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
+                  try {
+                    const response = await fetch(url, {
+                      credentials: "include", cache: "no-store",
+                      headers: {accept: "application/json"}, signal: controller.signal,
+                    });
+                    const text = await response.text();
+                    let body;
+                    try { body = JSON.parse(text); } catch (_) { body = {raw: text.slice(0, 500)}; }
+                    return {status: response.status, body};
+                  } catch (error) {
+                    return {status: 0, body: {}, error: String((error && error.name) || error || "fetch_failed")};
+                  } finally { clearTimeout(timer); }
+                }"""
+
+
+def _fetch_session_in_page(page: Any, session_url: str, timeout_ms: int) -> dict[str, Any]:
+    raw = page.evaluate(_IN_PAGE_SESSION_JS, {"url": session_url, "timeoutMs": timeout_ms})
+    return raw if isinstance(raw, dict) else {"status": 0, "body": {}}
+
+
+def _select_live_page(session) -> None:
+    """Let a driver that owns its own page selection recover before the next poll."""
+    select_page = getattr(session, "select_live_page", None)
+    if not callable(select_page):
+        return
+    try:
+        select_page()
+    except Exception as exc:
+        logger.debug("browser flow session diagnostic ignored: %s", exc)
+
+
+def _session_token_candidate(body: dict[str, Any], email: str) -> tuple[str, str, dict[str, Any]]:
+    """Return ``(access_token, id_token, user)``; raise on a foreign-account session."""
+    _session_raw: object = body.get("session")
+    candidate = _session_raw if isinstance(_session_raw, dict) else body
+    access_token = str(
+        candidate.get("accessToken") or candidate.get("access_token") or body.get("accessToken") or ""
+    ).strip()
+    _user_raw: object = candidate.get("user")
+    user = _user_raw if isinstance(_user_raw, dict) else body.get("user")
+    if not access_token:
+        return "", "", user or {}
+    user_email = str((user or {}).get("email") or "").strip().lower()
+    if user_email and user_email != email.lower():
+        raise BrowserRegistrationError("browser_session_email_mismatch")
+    id_token = str(candidate.get("idToken") or candidate.get("id_token") or "")
+    return access_token, id_token, user or {}
+
+
+def _session_failure_code(last_error_marker: str, last_status: int, last_fetch_error: str) -> str:
+    """Map the last poll outcome onto the stable failure code callers branch on."""
+    if "chatgpt_context_unavailable" in last_error_marker:
+        return "browser_chatgpt_context_unavailable"
+    if last_status == 429:
+        return "browser_session_rate_limited"
+    if last_status >= 500:
+        return "browser_session_unavailable"
+    if last_status and last_status != 200:
+        return "browser_session_http_error"
+    if last_fetch_error and not last_status:
+        return "browser_session_request_failed"
+    return "browser_session_access_token_missing"
+
+
+def _session_failure_details(
+    session,
+    *,
+    last_status: int,
+    last_body_keys: list[str],
+    attempts: int,
+    last_fetch_error: str,
+) -> str:
+    """Operator-facing detail string for a failed session read."""
+    details = f"http_{last_status or 'unknown'}"
+    if last_body_keys:
+        details += ":keys=" + ",".join(last_body_keys)
+    details += f":attempts={attempts}"
+    if last_fetch_error:
+        details += ":error=" + last_fetch_error
+    state_fn = getattr(session, "context_state", None)
+    if not callable(state_fn):
+        return details
+    try:
+        state: Any = state_fn()
+        if isinstance(state, dict):
+            details += ":host=" + str(state.get("current_host") or "")
+            details += ":session_cookie=" + ("present" if state.get("session_cookie_present") else "absent")
+    except Exception as exc:
+        logger.debug("browser flow session diagnostic ignored: %s", exc)
+    return details
+
+
+def _poll_session(
+    fetch_fn: Callable[[str, int], Any],
+    *,
     chat_base: str,
     email: str,
-    *,
-    timeout_seconds: int = 90,
+    timeout_seconds: int,
+    default_timeout: int,
+    failure_session: Any = None,
+    on_fetch_error: Callable[[], None] | None = None,
+    min_token_iat: float = 0.0,
 ) -> dict[str, Any]:
-    # Selenium/Roxy performs the callback/window selection inside fetch_json;
-    # keep the generic session loop origin-safe by letting that adapter own the
-    # final navigation instead of forcing a second page.goto here.
-    deadline = time.monotonic() + max(1, int(timeout_seconds or 90))
+    """Shared ``/api/auth/session`` polling loop for session-adapter and in-page fetch."""
+    deadline = time.monotonic() + max(1, int(timeout_seconds or default_timeout))
+    session_url = f"{chat_base.rstrip('/')}/api/auth/session"
     last_status = 0
     last_body_keys: list[str] = []
     last_fetch_error = ""
@@ -152,16 +285,9 @@ def _session_payload(
         attempts += 1
         remaining_ms = max(1_000, min(5_000, int(max(0.1, deadline - time.monotonic()) * 1_000)))
         try:
-            session_url = f"{chat_base.rstrip('/')}/api/auth/session"
-            try:
-                payload = session.fetch_json(session_url, timeout_ms=remaining_ms)
-            except TypeError as exc:
-                # Keep compatibility with small third-party adapters that still
-                # expose the pre-timeout fetch_json(url) signature.
-                if "timeout_ms" not in str(exc):
-                    raise
-                payload = session.fetch_json(session_url)
-            last_fetch_error = ""
+            raw = fetch_fn(session_url, remaining_ms)
+            payload = raw if isinstance(raw, dict) else {}
+            last_fetch_error = str(payload.get("error") or "")
         except BrowserRegistrationError:
             raise
         except Exception as exc:
@@ -172,18 +298,14 @@ def _session_payload(
                     raise BrowserRegistrationError("browser_session_context_closed", last_fetch_error) from exc
             else:
                 consecutive_closed = 0
-            select_page = getattr(session, "select_live_page", None)
-            if callable(select_page):
-                try:
-                    select_page()
-                except Exception as exc:
-                    logger.debug("browser flow session diagnostic ignored: %s", exc)
+            if on_fetch_error is not None:
+                on_fetch_error()
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(1, remaining))
             continue
-        last_status = int(payload.get("status") or 0) if isinstance(payload, dict) else 0
-        body = payload.get("body") if isinstance(payload, dict) else {}
+        last_status = int(payload.get("status") or 0)
+        body = payload.get("body")
         if not isinstance(body, dict):
             body = {}
         last_body_keys = sorted(str(key) for key in body.keys())[:30]
@@ -198,55 +320,77 @@ def _session_payload(
         terminal_error = dom_fields._terminal_session_error(last_status, error_marker)
         if terminal_error:
             raise BrowserRegistrationError(terminal_error, f"http_{last_status or 'unknown'}")
-        _session_raw: object = body.get("session")
-        candidate = _session_raw if isinstance(_session_raw, dict) else body
-        access_token = str(
-            candidate.get("accessToken") or candidate.get("access_token") or body.get("accessToken") or ""
-        ).strip()
-        _user_raw: object = candidate.get("user")
-        user = _user_raw if isinstance(_user_raw, dict) else body.get("user")
-        user_email = str((user or {}).get("email") or "").strip().lower()
+        access_token, id_token, user = _session_token_candidate(body, email)
+        if access_token and min_token_iat > 0:
+            issued_at = jwt_iat(access_token)
+            # Reject cached intermediate-session ATs minted before landing settled.
+            # Opaque non-JWT tokens (iat == 0) are left to the caller's own checks.
+            if issued_at > 0 and issued_at < min_token_iat:
+                access_token = ""
         if access_token:
-            if user_email and user_email != email.lower():
-                raise BrowserRegistrationError("browser_session_email_mismatch")
             return {
                 "body": body,
                 "access_token": access_token,
-                "id_token": str(candidate.get("idToken") or candidate.get("id_token") or ""),
-                "user": user or {},
+                "id_token": id_token,
+                "user": user,
                 "status_code": last_status,
             }
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(1, remaining))
-    details = f"http_{last_status or 'unknown'}"
-    if last_body_keys:
-        details += ":keys=" + ",".join(last_body_keys)
-    details += f":attempts={attempts}"
-    if last_fetch_error:
-        details += ":error=" + last_fetch_error
-    state_fn = getattr(session, "context_state", None)
-    if callable(state_fn):
-        try:
-            state: Any = state_fn()
-            if isinstance(state, dict):
-                details += ":host=" + str(state.get("current_host") or "")
-                details += ":session_cookie=" + ("present" if state.get("session_cookie_present") else "absent")
-        except Exception as exc:
-            logger.debug("browser flow session diagnostic ignored: %s", exc)
-    if "chatgpt_context_unavailable" in last_error_marker:
-        code = "browser_chatgpt_context_unavailable"
-    elif last_status == 429:
-        code = "browser_session_rate_limited"
-    elif last_status >= 500:
-        code = "browser_session_unavailable"
-    elif last_status and last_status != 200:
-        code = "browser_session_http_error"
-    elif last_fetch_error and not last_status:
-        code = "browser_session_request_failed"
-    else:
-        code = "browser_session_access_token_missing"
-    raise BrowserRegistrationError(code, details)
+    details = _session_failure_details(
+        failure_session,
+        last_status=last_status,
+        last_body_keys=last_body_keys,
+        attempts=attempts,
+        last_fetch_error=last_fetch_error,
+    )
+    raise BrowserRegistrationError(_session_failure_code(last_error_marker, last_status, last_fetch_error), details)
+
+
+def _session_payload(
+    session: PlaywrightBrowserSession,
+    chat_base: str,
+    email: str,
+    *,
+    timeout_seconds: int = 90,
+) -> dict[str, Any]:
+    # Selenium/Roxy performs the callback/window selection inside fetch_json;
+    # keep the generic session loop origin-safe by letting that adapter own the
+    # final navigation instead of forcing a second page.goto here.
+    return _poll_session(
+        lambda url, timeout_ms: _fetch_session_endpoint(session, url, timeout_ms),
+        chat_base=chat_base,
+        email=email,
+        timeout_seconds=timeout_seconds,
+        default_timeout=90,
+        failure_session=session,
+        on_fetch_error=lambda: _select_live_page(session),
+    )
+
+
+def _session_payload_in_page(
+    page: Any,
+    chat_base: str,
+    email: str,
+    *,
+    timeout_seconds: int = 30,
+    min_token_iat: float = 0.0,
+) -> dict[str, Any]:
+    """Poll ``/api/auth/session`` through the browser page's own fetch.
+
+    Post-2FA token refresh must originate from the cloud browser, not the
+    local Playwright request context or curl. ``min_token_iat`` skips cached
+    cookie-embedded ATs minted before the given timestamp.
+    """
+    return _poll_session(
+        lambda url, timeout_ms: _fetch_session_in_page(page, url, timeout_ms),
+        chat_base=chat_base,
+        email=email,
+        timeout_seconds=timeout_seconds,
+        default_timeout=30,
+        min_token_iat=min_token_iat,
+    )
 
 
 def _browser_diagnostics(page: Any, driver: str) -> dict[str, Any]:
@@ -402,6 +546,15 @@ def _browser_failure_class(code: str) -> str:
 # worker forever -- the same trap ``external_sessions.probe`` fell into before
 # P2-3 gave it an in-page deadline.
 _TOTP_FETCH_BUDGET_MS = 20_000
+
+
+def _totp_now(secret: str) -> str:
+    """Generate the current TOTP code with the shared lazy ``pyotp`` import."""
+    import pyotp
+
+    # PyOTP 2.12+ ships py.typed without listing TOTP in __all__; lookup via
+    # getattr keeps pyright clean and preserves patch("pyotp.TOTP") test seams.
+    return str(getattr(pyotp, "TOTP")(secret).now())
 
 
 def _bind_totp_in_browser(
