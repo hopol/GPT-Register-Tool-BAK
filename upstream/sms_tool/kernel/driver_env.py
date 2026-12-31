@@ -231,6 +231,10 @@ DRIVER_ENV_OVERRIDES: dict[str, dict[str, tuple[str, str]]] = {
         "api_key": ("BROWSER302_API_KEY", "str"),
         "api_base": ("BROWSER302_API_BASE", "str"),
         "country": ("BROWSER302_COUNTRY", "str"),
+        "platform": ("BROWSER302_PLATFORM", "str"),
+        "group": ("BROWSER302_GROUP", "str"),
+        "isolate_group_per_session": ("BROWSER302_ISOLATE_GROUP", "bool"),
+        "fingerprint": ("BROWSER302_FINGERPRINT_JSON", "json"),
         "proxy_mode": ("BROWSER302_PROXY_MODE", "str"),
         "humanize_mode": ("BROWSER302_HUMANIZE_MODE", "str"),
         "use_lane_proxy": ("BROWSER302_USE_LANE_PROXY", "bool"),
@@ -259,9 +263,12 @@ def driver_config(config: Mapping[str, Any], name: str) -> Mapping[str, Any]:
     drivers = registration.get("drivers") if isinstance(registration, Mapping) else {}
     legacy = LEGACY_DRIVER_NAMES.get(name, "")
     value = drivers.get(name) if isinstance(drivers, Mapping) else {}
-    if (not isinstance(value, Mapping) or not value) and legacy and isinstance(drivers, Mapping):
-        value = drivers.get(legacy)
     result = dict(value) if isinstance(value, Mapping) else {}
+    if legacy and isinstance(drivers, Mapping):
+        legacy_value = drivers.get(legacy)
+        if isinstance(legacy_value, Mapping):
+            for legacy_key, legacy_item in legacy_value.items():
+                result.setdefault(legacy_key, legacy_item)
 
     for key, (env_name, value_type) in DRIVER_ENV_OVERRIDES.get(name, {}).items():
         raw = os.getenv(env_name)

@@ -11,11 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import threading
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -295,20 +293,25 @@ def _prune_probe_cache_entries(entries: dict[str, Any], *, now: float, ttl: int)
     return cleaned, changed
 
 
+def _state_file_io():
+    """Delayed import: ``phone -> proxy`` is not an existing module-level edge."""
+    from ..proxy.state_file import read_state_file, write_state_file
+
+    return read_state_file, write_state_file
+
+
 def _load_probe_cache() -> dict:
     path = _cache_path()
     now = time.time()
     ttl = _cache_ttl_seconds()
+    read_state_file, _ = _state_file_io()
     with _CACHE_LOCK:
         disk_dirty = False
         if path.exists():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    cleaned, disk_dirty = _prune_probe_cache_entries(data, now=now, ttl=ttl)
-                    _TRANSIENT_CACHE.update(cleaned)
-            except (OSError, ValueError, TypeError):
-                pass
+            data = read_state_file(path)
+            if data:
+                cleaned, disk_dirty = _prune_probe_cache_entries(data, now=now, ttl=ttl)
+                _TRANSIENT_CACHE.update(cleaned)
         pruned_mem, mem_dirty = _prune_probe_cache_entries(_TRANSIENT_CACHE, now=now, ttl=ttl)
         if mem_dirty:
             _TRANSIENT_CACHE.clear()
@@ -322,27 +325,18 @@ def _save_probe_cache() -> None:
     path = _cache_path()
     now = time.time()
     ttl = _cache_ttl_seconds()
+    _, write_state_file = _state_file_io()
     with _CACHE_LOCK:
         pruned, changed = _prune_probe_cache_entries(_TRANSIENT_CACHE, now=now, ttl=ttl)
         if changed:
             _TRANSIENT_CACHE.clear()
             _TRANSIENT_CACHE.update(pruned)
-        temp: Path | None = None
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(_TRANSIENT_CACHE, ensure_ascii=False, indent=2)
-            # Atomic replace so concurrent worker probes never observe or leave a
-            # half-written cache file.  The temp name is unique per process+call
-            # to avoid collisions even if the lock is ever bypassed.
-            temp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-            temp.write_text(payload, encoding="utf-8")
-            os.replace(temp, path)
+            # Atomic replace + the cross-process write lock this cache used to
+            # lack: two workers writing the same file could lose an update.
+            write_state_file(path, _TRANSIENT_CACHE, ensure_ascii=False, indent=2)
         except OSError:
-            if temp is not None:
-                try:
-                    temp.unlink()
-                except OSError:
-                    pass
+            pass
 
 
 def _probe_timeout_seconds() -> int:
@@ -387,8 +381,17 @@ def _materialize_cached_probe(cached: dict[str, Any], proxy: str, gateway: str) 
 
 
 def _probe_cache_key(proxy: str, expected_country: str) -> str:
-    gateway = normalize_proxy_url(proxy, strip_session=True) or proxy
-    raw = json.dumps({"proxy": gateway, "expected": str(expected_country or "").upper()}, sort_keys=True)
+    normalized = normalize_proxy_url(proxy) or proxy
+    gateway = normalize_proxy_url(proxy, strip_session=True) or normalized
+    # Sticky sessions on one gateway can exit through different IPs/countries.
+    # Reusing a gateway-only geo verdict made a newly rotated session inherit
+    # the previous session's country. Keep the gateway key for non-sticky
+    # proxies, but include the normalized session identity when one exists;
+    # credentials never enter the key in plaintext (only its SHA-256 digest).
+    identity = gateway
+    if normalized != gateway:
+        identity = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    raw = json.dumps({"proxy": identity, "expected": str(expected_country or "").upper()}, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -434,7 +437,11 @@ def probe_proxy(proxy: str, expected_country: str = "", *, use_cache: bool = Tru
     if not proxy:
         return {"ok": True, "proxy": "", "scheme": "direct", "cache": False}
     gateway = normalize_proxy_url(proxy, strip_session=True) or proxy
-    key = _probe_cache_key(gateway, expected_country)
+    # Build the key from the full candidate, not the gateway-only value.  A
+    # sticky provider can rotate the exit IP while keeping host:port stable;
+    # passing ``gateway`` here silently discarded the session-aware keying in
+    # ``_probe_cache_key`` and reintroduced cross-session geo reuse.
+    key = _probe_cache_key(proxy, expected_country)
     redacted = redact_proxy_url(proxy)
     ttl = _cache_ttl_seconds()
     own_event: threading.Event | None = None
@@ -502,8 +509,14 @@ def probe_proxy_with_scheme_detection(proxy: str, expected_country: str = "", *,
     if not proxy:
         return {"ok": True, "proxy": "", "scheme": "direct"}
     candidates = [proxy]
-    if proxy.startswith(("socks5h://", "socks5://")):
-        candidates.append(proxy.replace("socks5h://", "http://", 1).replace("socks5://", "http://", 1))
+    if proxy.startswith("socks5h://"):
+        # Keep remote-DNS semantics first, then try the local-DNS SOCKS variant
+        # before treating a provider's mislabeled endpoint as HTTP CONNECT.
+        candidates.append(proxy.replace("socks5h://", "socks5://", 1))
+        candidates.append(proxy.replace("socks5h://", "http://", 1))
+    elif proxy.startswith("socks5://"):
+        candidates.append(proxy.replace("socks5://", "socks5h://", 1))
+        candidates.append(proxy.replace("socks5://", "http://", 1))
     elif proxy.startswith("http://"):
         candidates.append(proxy.replace("http://", "socks5h://", 1))
     attempts = []

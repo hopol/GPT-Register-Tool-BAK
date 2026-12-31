@@ -205,3 +205,92 @@ def test_select_operation_proxy_still_puts_explicit_input_first():
         )
         == "http://explicit.example:8000"
     )
+
+
+def test_browser302_health_and_promotion_probes_restore_registration_affinity_by_default():
+    """Cloud Browser302 accounts are bound to their registration sticky exit."""
+    config = {
+        "proxy": {
+            "pool": [
+                "http://user-session-BASE:pass@signup.example:8000",
+                "http://user-session-OTHER:pass@other.example:8000",
+            ]
+        },
+        "account_health": {},
+    }
+    account = {
+        "email": "b302@example.com",
+        "identity_context": {
+            "proxy_affinity": {
+                "host": "signup.example",
+                "port": 8000,
+                "scheme": "http",
+                "session_kind": "username_sid",
+                "session_id": "MYSID",
+            },
+            "browser_identity": {"driver": "browser302"},
+        },
+    }
+    for operation in ("liveness", "promotion"):
+        candidates = operation_proxy_candidates(account, operation=operation, config=config)
+        assert candidates[0].source == "registration_affinity"
+        assert candidates[0].proxy == "http://user-session-MYSID:pass@signup.example:8000"
+        assert (
+            select_operation_proxy(account, operation=operation, config=config)
+            == "http://user-session-MYSID:pass@signup.example:8000"
+        )
+
+    non_browser302 = {
+        "email": "protocol@example.com",
+        "identity_context": {
+            "proxy_affinity": {
+                "host": "signup.example",
+                "port": 8000,
+                "scheme": "http",
+                "session_kind": "username_sid",
+                "session_id": "MYSID",
+            },
+            "browser_identity": {"driver": "playwright"},
+        },
+    }
+    assert (
+        select_operation_proxy(non_browser302, operation="liveness", config=config)
+        == "http://user-session-OTHER:pass@other.example:8000"
+    )
+
+
+def test_health_lanes_share_the_protocol_registration_egress():
+    """2026-12-30: liveness_pool / promotion_pool restated protocol_registration_pool.
+
+    Three keys carried one value. The health lanes now read the pool the
+    protocol-registration lane declares instead of keeping their own copy, and
+    health_browser keeps its own chain (it resolves to the browser pool).
+    """
+    config = {
+        "proxy": {
+            "protocol_registration_pool": ["http://B.example:8000", "http://B2.example:8000"],
+            "registration": "http://A.example:8000",
+            "pool": ["http://A.example:8000"],
+        }
+    }
+    shared = ["http://B.example:8000", "http://B2.example:8000"]
+    assert proxy_pool_for(config, "protocol_registration") == shared
+    assert proxy_pool_for(config, "liveness") == shared
+    assert proxy_pool_for(config, "relogin") == shared
+    assert proxy_pool_for(config, "promotion") == shared
+    assert proxy_pool_for(config, "health_browser") == ["http://A.example:8000"]
+
+
+def test_explicit_health_pool_still_beats_the_shared_protocol_egress():
+    config = {
+        "proxy": {"protocol_registration_pool": ["http://B.example:8000"], "health": ["http://H.example:8000"]},
+        "account_health": {"proxy_pool": ["http://AP.example:8000"]},
+    }
+    assert proxy_pool_for(config, "liveness") == ["http://AP.example:8000"]
+    assert proxy_pool_for(config, "promotion") == ["http://AP.example:8000"]
+
+
+def test_no_protocol_pool_declared_keeps_the_registration_fallback():
+    config = {"proxy": {"registration": "http://A.example:8000", "pool": ["http://A.example:8000"]}}
+    assert proxy_pool_for(config, "liveness") == ["http://A.example:8000"]
+    assert proxy_pool_for(config, "promotion") == ["http://A.example:8000"]

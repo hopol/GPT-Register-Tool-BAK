@@ -8,13 +8,14 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 from ..kernel.cross_process_gate import cross_process_write_lock
 from ..kernel.native_loader import load_native_module
 from ..kernel.paths import runtime_file
 from .entry import strip_session_id
+from .state_file import read_state_file, write_state_file
 
 _NATIVE_PROXY_HEALTH = load_native_module(
     "sms-kernel-rs", "sms_kernel_rs.proxy_health_rank", "RUST_ANYTHING_UNIT_PROXY_HEALTH_RANK"
@@ -78,11 +79,7 @@ class ProxyHealthTracker:
         return cls.key(canonical)
 
     def _read(self) -> dict[str, dict[str, Any]]:
-        try:
-            value = json.loads(self._path.read_text(encoding="utf-8"))
-            return value if isinstance(value, dict) else {}
-        except (OSError, ValueError, TypeError):
-            return {}
+        return cast(dict[str, dict[str, Any]], read_state_file(self._path))
 
     @staticmethod
     def _prune_stale(data: dict[str, dict[str, Any]], now: float) -> None:
@@ -98,10 +95,9 @@ class ProxyHealthTracker:
             data.pop(key, None)
 
     def _write(self, data: dict[str, dict[str, Any]]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self._path.with_suffix(self._path.suffix + ".tmp")
-        temp.write_text(json.dumps(data, ensure_ascii=True, separators=(",", ":")), encoding="utf-8")
-        temp.replace(self._path)
+        # ``record`` already holds the cross-process lock across its
+        # read-modify-write, so this write must not take it again.
+        write_state_file(self._path, data, compact=True, locked=False)
 
     def record(self, proxy: str, *, ok: bool, error: str = "") -> None:
         key = self.template_key(proxy)
@@ -110,7 +106,14 @@ class ProxyHealthTracker:
         lock_path = self._path.with_suffix(self._path.suffix + ".lock")
         with _FILE_LOCK, cross_process_write_lock(lock_path):
             data = self._read()
+            # Persist both the gateway aggregate and the exact sticky-session
+            # row.  Ranking needs the aggregate success rate, but a cooling
+            # session must not be selected merely because a sibling session on
+            # the same endpoint is healthy.
+            exact_key = self.key(proxy)
             keys = [key]
+            if exact_key not in keys:
+                keys.append(exact_key)
             endpoint = self._endpoint_key(proxy)
             if endpoint not in keys:
                 keys.append(endpoint)
@@ -166,6 +169,11 @@ class ProxyHealthTracker:
             and type(self)._read is ProxyHealthTracker._read
             and "_read" not in self.__dict__
             and all(isinstance(p, str) for p in proxies)
+            # The native fast path predates exact sticky-session cooldowns.
+            # Keep it for static endpoints, but use the Python scorer whenever
+            # a candidate carries session identity so per-session cooldowns are
+            # honored consistently.
+            and all(self.key(p) == self.template_key(p) for p in proxies)
         ):
             with _FILE_LOCK, self._lock:
                 try:
@@ -181,14 +189,21 @@ class ProxyHealthTracker:
 
 def _rank_proxies_from_data(data: Mapping[str, Any], proxies: list[str], now: float) -> list[str]:
     def score(proxy: str) -> tuple[int, float, int]:
-        row = (
-            data.get(ProxyHealthTracker.template_key(proxy))
-            or data.get(ProxyHealthTracker.key(proxy))
-            or data.get(ProxyHealthTracker._endpoint_key(proxy), {})
+        # Prefer aggregate counters for stable ranking, but inspect all three
+        # identities for cooldown.  The exact sticky-session row is the one
+        # that prevents a failed session from being selected behind a healthy
+        # sibling on the same gateway.
+        exact = data.get(ProxyHealthTracker.key(proxy), {})
+        template = data.get(ProxyHealthTracker.template_key(proxy), {})
+        endpoint = data.get(ProxyHealthTracker._endpoint_key(proxy), {})
+        # Only a non-empty mapping represents an actual recorded row. Using
+        # ``isinstance(candidate, Mapping)`` alone treated a missing key's ``{}``
+        # default as an existing clean record and masked the endpoint stats.
+        rows = [row for row in (exact, template, endpoint) if isinstance(row, Mapping) and row]
+        row = next(
+            (candidate for candidate in (exact, template, endpoint) if isinstance(candidate, Mapping) and candidate), {}
         )
-        if not isinstance(row, Mapping):
-            row = {}
-        cooldown = float(row.get("cooldown_until", 0) or 0)
+        cooldown = max((float(candidate.get("cooldown_until", 0) or 0) for candidate in rows), default=0.0)
         if cooldown > now:
             return (1, cooldown, 0)
         success = int(row.get("success", 0) or 0)
