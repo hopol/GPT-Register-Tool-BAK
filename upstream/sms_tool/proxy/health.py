@@ -11,11 +11,10 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
-from ..kernel.cross_process_gate import cross_process_write_lock
 from ..kernel.native_loader import load_native_module
 from ..kernel.paths import runtime_file
+from ..kernel.state_file import read_state_file, update_state_file, write_state_file
 from .entry import strip_session_id
-from .state_file import read_state_file, write_state_file
 
 _NATIVE_PROXY_HEALTH = load_native_module(
     "sms-kernel-rs", "sms_kernel_rs.proxy_health_rank", "RUST_ANYTHING_UNIT_PROXY_HEALTH_RANK"
@@ -30,6 +29,17 @@ _FILE_LOCK = threading.Lock()
 # Additive-smoothing prior for the success rate used by ``ProxyHealthTracker.rank``.
 # 1 == Laplace. See the ``rank`` docstring for why the raw ratio is not enough.
 _SMOOTHING_PRIOR = 1.0
+#: Cooldown tiers by failure evidence. A bad credential is not a transient
+#: timeout: it stays quarantined for 30 minutes, a Cloudflare/challenge verdict
+#: for 10, a transport drop for a minute. The first cooldown (3rd failure) uses
+#: the tier's base; every later consecutive failure doubles it up to the cap.
+_COOLDOWN_TIERS: tuple[tuple[tuple[str, ...], float], ...] = (
+    (("407", "401", "proxy authentication", "invalid_auth", "invalid credentials", "credential"), 1800.0),
+    (("403", "429", "challenge", "cloudflare", "forbidden", "blocked", "cf-"), 600.0),
+    (("timeout", "timed out", "timed_out", "502", "503", "504", "tunnel", "reset", "eof", "ssl"), 60.0),
+)
+_COOLDOWN_DEFAULT_SECONDS = 120.0
+_COOLDOWN_MAX_SECONDS = 1800.0
 #: Idle rows older than 24h decay so ancient failures do not permanently poison
 #: a recovered residential gateway.
 _DECAY_WINDOW_SECONDS = 86_400.0
@@ -95,51 +105,50 @@ class ProxyHealthTracker:
             data.pop(key, None)
 
     def _write(self, data: dict[str, dict[str, Any]]) -> None:
-        # ``record`` already holds the cross-process lock across its
-        # read-modify-write, so this write must not take it again.
+        # ``record`` writes through ``update_state_file`` (which holds both locks
+        # across its read-modify-write), so nothing calls this directly today;
+        # kept for the patch surface the tests use.
         write_state_file(self._path, data, compact=True, locked=False)
 
     def record(self, proxy: str, *, ok: bool, error: str = "") -> None:
         key = self.template_key(proxy)
         if key == ":0":
             return
-        lock_path = self._path.with_suffix(self._path.suffix + ".lock")
-        with _FILE_LOCK, cross_process_write_lock(lock_path):
-            data = self._read()
-            # Persist both the gateway aggregate and the exact sticky-session
-            # row.  Ranking needs the aggregate success rate, but a cooling
-            # session must not be selected merely because a sibling session on
-            # the same endpoint is healthy.
-            exact_key = self.key(proxy)
-            keys = [key]
-            if exact_key not in keys:
-                keys.append(exact_key)
-            endpoint = self._endpoint_key(proxy)
-            if endpoint not in keys:
-                keys.append(endpoint)
-            now = time.time()
+
+        # Persist both the gateway aggregate and the exact sticky-session row.
+        # Ranking needs the aggregate success rate, but a cooling session must
+        # not be selected merely because a sibling session on the same endpoint
+        # is healthy.
+        keys = [key]
+        for extra in (self.key(proxy), self._endpoint_key(proxy)):
+            if extra not in keys:
+                keys.append(extra)
+        now = time.time()
+
+        def mutate(data: dict[str, Any]) -> None:
             for item_key in keys:
                 row = data.setdefault(
                     item_key,
                     {"success": 0, "failure": 0, "cooldown_until": 0, "last_error": "", "updated_at": now},
                 )
-                last_ts = float(row.get("updated_at") or 0)
-                if last_ts > 0 and (now - last_ts) >= _DECAY_WINDOW_SECONDS:
-                    row["success"] = int(row.get("success", 0) or 0) // 2
-                    row["failure"] = int(row.get("failure", 0) or 0) // 2
-                row["success" if ok else "failure"] = int(row.get("success" if ok else "failure", 0) or 0) + 1
-                row["last_error"] = "" if ok else str(error or "")[:120]
-                row["updated_at"] = now
-                if (
-                    not ok
-                    and int(row.get("failure", 0)) >= 3
-                    and int(row.get("failure", 0)) > int(row.get("success", 0))
-                ):
-                    row["cooldown_until"] = now + 120
-                if ok:
-                    row["cooldown_until"] = 0
+                _record_row(row, ok=ok, error=error, now=now)
             self._prune_stale(data, now)
-            self._write(data)
+
+        with _FILE_LOCK:
+            update_state_file(self._path, mutate, compact=True)
+
+    def cooldown_remaining(self, proxy: str) -> float:
+        """Seconds this exit is still cooling across all three of its row keys."""
+        if not str(proxy or "").strip():
+            return 0.0
+        keys = (self.key(proxy), self.template_key(proxy), self._endpoint_key(proxy))
+        data = self._read()
+        until = 0.0
+        for key in keys:
+            row = data.get(key)
+            if isinstance(row, Mapping):
+                until = max(until, float(row.get("cooldown_until") or 0))
+        return max(0.0, until - time.time())
 
     def rank(self, proxies: list[str]) -> list[str]:
         """Order candidates worst-last: cooling, then worst success rate, then most failed.
@@ -185,6 +194,45 @@ class ProxyHealthTracker:
         with _FILE_LOCK, self._lock:
             data = self._read()
         return _rank_proxies_from_data(data, proxies, now)
+
+
+def cooldown_seconds_for(error: str, fail_streak: int) -> float:
+    """Cooldown for one failure: tier base, doubled per consecutive failure.
+
+    ``fail_streak`` is the row's consecutive-failure count including this one;
+    the streak is what makes recovery a half-open probe: the row re-enters the
+    pool when the cooldown expires, one success resets it, and another failure
+    waits twice as long.
+    """
+    text = str(error or "").lower()
+    base = _COOLDOWN_DEFAULT_SECONDS
+    for needles, seconds in _COOLDOWN_TIERS:
+        if any(needle in text for needle in needles):
+            base = seconds
+            break
+    exponent = max(0, min(int(fail_streak) - 3, 6))
+    return min(base * 2**exponent, _COOLDOWN_MAX_SECONDS)
+
+
+def _record_row(row: dict[str, Any], *, ok: bool, error: str, now: float) -> None:
+    """Fold one outcome into one health row (decay, counters, tiered cooldown)."""
+    last_ts = float(row.get("updated_at") or 0)
+    if last_ts > 0 and (now - last_ts) >= _DECAY_WINDOW_SECONDS:
+        row["success"] = int(row.get("success", 0) or 0) // 2
+        row["failure"] = int(row.get("failure", 0) or 0) // 2
+    field = "success" if ok else "failure"
+    row[field] = int(row.get(field, 0) or 0) + 1
+    row["last_error"] = "" if ok else str(error or "")[:120]
+    row["updated_at"] = now
+    failure = int(row.get("failure", 0) or 0)
+    if ok:
+        row["cooldown_until"] = 0
+        row["fail_streak"] = 0
+        return
+    streak = int(row.get("fail_streak", 0) or 0) + 1
+    row["fail_streak"] = streak
+    if failure >= 3 and failure > int(row.get("success", 0) or 0):
+        row["cooldown_until"] = now + cooldown_seconds_for(error, streak)
 
 
 def _rank_proxies_from_data(data: Mapping[str, Any], proxies: list[str], now: float) -> list[str]:
@@ -242,4 +290,10 @@ def rank_proxies(health_json: str, proxies: list[str], now: float) -> list[str]:
     return _rank_proxies_from_json(health_json, proxies, now)
 
 
-__all__ = ["ProxyHealthTracker", "proxy_health_key", "proxy_health_template_key", "rank_proxies"]
+__all__ = [
+    "ProxyHealthTracker",
+    "cooldown_seconds_for",
+    "proxy_health_key",
+    "proxy_health_template_key",
+    "rank_proxies",
+]

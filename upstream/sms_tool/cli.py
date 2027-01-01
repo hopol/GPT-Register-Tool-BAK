@@ -1086,8 +1086,23 @@ def _dispatch_payment_cli(args) -> bool:
     if getattr(args, "seashore_quota", False):
         _seashore_quota(args)
         return True
+    if getattr(args, "payment_operation", None):
+        payment_commands.payment_operation(args, _payment_command_context())
+        return True
     if getattr(args, "protocol_card_quote", False) or getattr(args, "protocol_card_pay", False):
         _protocol_card_payment(args)
+        return True
+    if getattr(args, "upgrade_plan", None):
+        payment_commands.upgrade_plan(args, _payment_command_context())
+        return True
+    if getattr(args, "buy_credits", None) is not None:
+        payment_commands.buy_credits(args, _payment_command_context())
+        return True
+    if getattr(args, "redeem_plan", None):
+        payment_commands.redeem_plan(args, _payment_command_context())
+        return True
+    if getattr(args, "create_plan_checkout", None):
+        payment_commands.create_plan_checkout_link(args, _payment_command_context())
         return True
     return False
 

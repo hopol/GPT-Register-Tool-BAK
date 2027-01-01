@@ -18,9 +18,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from ..kernel.cross_process_gate import cross_process_write_lock  # noqa: F401  (re-exported for tests)
-from .state_file import write_state_file
 from ..kernel.native_loader import load_native_module
+from ..kernel.state_file import write_state_file
 from .entry import (
     normalize_proxy_url,
     redact_proxy_url as _canon_redact_proxy_url,
@@ -158,6 +157,28 @@ class StageProxyState:
             write_state_file(self.path, data, ensure_ascii=True, indent=2, sort_keys=True)
             self._raw_json = serialized
 
+    def snapshot(self) -> dict[str, int]:
+        """Credential-free row counts for the operator census (never the rows)."""
+        data = self._load()
+        stages = data.get("stages") or {}
+        return {
+            "stage_rows": sum(len(group) for group in stages.values() if isinstance(group, Mapping)),
+            "pair_rows": len(data.get("pairs") or {}),
+            "probe_rows": len(data.get("probes") or {}),
+        }
+
+    def prune(self) -> int:
+        """Apply the 7-day stale-row prune now; returns rows removed."""
+        if not self.enabled:
+            return 0
+        with self._lock:
+            before = self.snapshot()
+            data = self._load()
+            _prune_stale_entries(data)
+            self._save()
+            after = self.snapshot()
+        return sum(before[key] - after[key] for key in before)
+
     def _record(self, stage: str, proxy: str) -> dict[str, Any]:
         self._raw_json = None
         stages = self._load().setdefault("stages", {})
@@ -182,6 +203,27 @@ class StageProxyState:
                 record["last_fail"] = now
                 record["last_reason"] = str(reason or "failed")[:200]
             self._save()
+
+    def cooling_remaining(self, proxy: str) -> int:
+        """Seconds until this exit leaves the stage fail-cooldown (0 = usable)."""
+        if not self.enabled or not proxy or self.fail_cooldown_seconds <= 0:
+            return 0
+        key = proxy_key(proxy)
+        now = int(time.time())
+        remaining = 0
+        stages = self._load().get("stages") or {}
+        if not isinstance(stages, Mapping):
+            return 0
+        for group in stages.values():
+            if not isinstance(group, Mapping):
+                continue
+            record = group.get(key)
+            if not isinstance(record, Mapping):
+                continue
+            last_fail = int(record.get("last_fail") or 0)
+            if last_fail and int(record.get("fail") or 0) >= self.fail_skip_after:
+                remaining = max(remaining, self.fail_cooldown_seconds - (now - last_fail))
+        return max(0, remaining)
 
     def record_zero_result(self, proxy: str, country: str, amount: int | None) -> None:
         if not self.enabled or not proxy or amount is None:

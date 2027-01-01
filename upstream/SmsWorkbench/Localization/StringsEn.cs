@@ -777,7 +777,6 @@ namespace SmsWorkbench.Localization
                 = "A backend task is already running. Wait for it to finish or cancel it before starting payment link extraction.",
 
             // ── Protocol card payment / quote (non-CAPTCHA cs_ & oaics_) ────
-            ["协议卡付"] = "Protocol card pay",
             ["协议卡付 / 报价"] = "Protocol card pay / quote",
             ["非验证码直连：支持 Stripe Hosted (cs_) 与 Custom (oaics_) 结账，遇 3DS/人机挑战自动中止交还浏览器"]
                 = "Direct non-CAPTCHA checkout for Stripe Hosted (cs_) and Custom (oaics_); safely hands off 3DS/challenges to your browser",
@@ -816,6 +815,10 @@ namespace SmsWorkbench.Localization
                 = "oaics_ custom checkout does not support reusing an existing pm_; enter card number, expiry, and CVC directly.",
             ["遇到 3DS / 人机挑战，请在浏览器打开结账页面手动完成验证。"]
                 = "3DS or human-verification challenge detected. Open the checkout URL in your browser to finish manually.",
+            ["Stripe Elements 被动人机验证 (passive CAPTCHA) 拦截：协议引擎不破解验证码，请在浏览器完成本次支付。"]
+                = "Blocked by Stripe Elements passive CAPTCHA: the protocol engine never solves CAPTCHAs. Finish this payment in your browser.",
+            ["3DS 验证需在浏览器完成：未勾选“自动提交 3DS 指纹”时协议引擎会停在此处。"]
+                = "3DS verification must be finished in the browser: without \"Auto-submit 3DS fingerprint\" the protocol engine stops here.",
             ["协议卡付未完成，请查看返回详情。"] = "Protocol card payment did not complete. Check the response details.",
             ["后端返回了无效的 JSON 对象。"] = "The backend returned an invalid JSON object.",
             ["协议卡付命令超时。"] = "Protocol card payment command timed out.",
@@ -842,6 +845,27 @@ namespace SmsWorkbench.Localization
             ["安全码 (CVC) 必须是 3-4 位数字。"] = "Security code (CVC) must be 3–4 digits.",
             ["已有后端任务正在运行，请先等待其完成或取消后再发起协议卡付。"]
                 = "A backend task is already running. Wait for it to finish or cancel it before starting protocol card payment.",
+            ["价格护栏（计划）"] = "Price guard (plan)",
+            ["不校验价格护栏"] = "No price guard",
+            ["自动提交 3DS 指纹（不停在人工验证）"] = "Auto-submit 3DS fingerprint (do not stop at manual verification)",
+            ["协议直充"] = "Protocol direct purchase",
+            ["生成结账链接"] = "Create checkout link",
+            ["已生成结账链接"] = "Checkout link created",
+            ["正在生成结账链接…"] = "Creating checkout link…",
+            ["已生成结账链接并填入下方；可继续查询报价或执行协议支付。"]
+                = "Checkout link created and filled in below; you can quote or pay next.",
+            ["Stripe 公钥 (pk_...，可留空用默认)"] = "Stripe publishable key (pk_..., optional)",
+            ["留空用默认公钥，或输入 pk_live_... / pk_test_..."]
+                = "Leave empty for the default key, or enter pk_live_... / pk_test_...",
+            ["Stripe 公钥必须以 pk_ 开头，或留空使用默认公钥。"]
+                = "The Stripe publishable key must start with pk_, or leave it empty to use the default key.",
+            ["Plus 试用"] = "Plus trial",
+            ["Plus 直充"] = "Plus direct",
+            ["Go 直充"] = "Go direct",
+            ["Pro 5x 直充"] = "Pro 5x direct",
+            ["Pro 20x 直充"] = "Pro 20x direct",
+            ["Pro Max 直充"] = "Pro Max direct",
+            ["Team 直充"] = "Team direct",
 
             // ── Appearance presets & tweakcn CSS theme engine ───────────────
             ["外观与主题"] = "Appearance & themes",
@@ -918,6 +942,30 @@ namespace SmsWorkbench.Localization
             ["输入 pk_live_... 或 pk_test_..."] = "Enter pk_live_... or pk_test_...",
             ["http:// 或 socks5://（可选）"] = "http:// or socks5:// (optional)",
             ["查询报价或执行支付后，此处将显示脱敏结构化 JSON 结果…"] = "Redacted structured JSON output will appear here after quoting or paying…",
+            ["协议直充、查询报价或执行支付后，此处将显示可读的执行结果…"]
+                = "The readable result appears here after creating a link, quoting, or paying…",
+            ["金额"] = "Amount",
+            ["结账方式"] = "Checkout mode",
+            ["会话"] = "Session",
+            ["支付意图"] = "Payment intent",
+            ["挑战类型"] = "Challenge type",
+            ["交易号"] = "Charge ID",
+            ["结账链接"] = "Checkout URL",
+            ["错误码"] = "Error code",
+            ["结果代码"] = "Result code",
+            ["错误阶段"] = "Error stage",
+            ["拒绝码"] = "Decline code",
+            ["说明"] = "Message",
+            ["失败详情"] = "Failure detail",
+            ["计划"] = "Plan",
+            ["需要验证"] = "Verification required",
+            ["待确认"] = "Awaiting confirmation",
+            ["等待支付方式"] = "Awaiting payment method",
+            ["已成功"] = "Succeeded",
+            ["人机验证"] = "Human verification",
+            ["3DS 验证"] = "3DS verification",
+            ["Stripe Hosted 结账 (cs_)"] = "Stripe Hosted checkout (cs_)",
+            ["ChatGPT 自定义结账 (oaics_)"] = "ChatGPT custom checkout (oaics_)",
             // ── Bottom log panel / registration stage lines ──────────────
             ["=========== 启动：{0} =========="] = "=========== Startup: {0} ==========",
             ["[*] 任务返回结构化结果（详情见结果弹窗与任务列表）"] = "[*] Task returned structured result (see result dialog and task list)",
@@ -987,6 +1035,34 @@ namespace SmsWorkbench.Localization
             ["2FA 后获取登录验证码"] = "Fetching post-2FA OTP",
             ["签发 2FA 后新会话"] = "Minting post-2FA session",
             ["[!] 2FA 后新令牌刷新失败（{0}），已保留 2FA 前令牌"] = "[!] Post-2FA token refresh failed ({0}); kept pre-2FA token",
+            ["查询支付对账台账"] = "List payment operations",
+            ["台账记录标识"] = "Ledger record id",
+            ["idempotency_key_hash 或 operation_id"] = "idempotency_key_hash or operation_id",
+            ["paid 表示已扣款（禁止重放）；failed 表示未扣款（允许重放）"] = "paid means charged (replay blocked); failed means not charged (replay allowed)",
+            ["结案"] = "Resolve",
+            ["按所选结论人工结案该记录"] = "Close this record with the selected verdict",
+            ["列出幂等台账记录及是否阻塞重放（只读）"] = "List idempotency ledger records and whether replay is blocked (read-only)",
+            ["支付对账台账"] = "Payment operation ledger",
+            ["支付对账台账查询超时（30s）"] = "Payment operation ledger query timed out (30s)",
+            ["后端未返回支付对账台账结果。"] = "The backend returned no payment operation ledger result.",
+            ["请先填写要结案的记录标识（idempotency_key_hash 或 operation_id）。"] = "Enter the record id to resolve first (idempotency_key_hash or operation_id).",
+            ["结案结论只能是 paid 或 failed。"] = "The verdict must be paid or failed.",
+            ["支付对账结案"] = "Resolve payment operation",
+            ["支付对账结案超时（30s）"] = "Payment operation resolve timed out (30s)",
+            ["后端未返回支付对账结案结果。"] = "The backend returned no payment operation resolve result.",
+            ["支付对账台账查询失败："] = "Payment operation ledger query failed: ",
+            ["支付对账台账：共 {0} 条，阻塞重放 {1} 条"] = "Payment operation ledger: {0} records, {1} blocking replay",
+            ["{0}（{1}）"] = "{0} ({1})",
+            ["支付对账结案失败："] = "Payment operation resolve failed: ",
+            ["支付对账已结案：结论 {0} · 状态 {1} · {2}"] = "Payment operation resolved: verdict {0} · status {1} · {2}",
+            ["允许重放"] = "replay allowed",
+            ["禁止重放"] = "replay blocked",
+            ["正在查询支付对账台账..."] = "Listing payment operation ledger...",
+            ["支付对账台账查询已取消。"] = "Payment operation ledger query cancelled.",
+            ["支付对账台账查询超时。"] = "Payment operation ledger query timed out.",
+            ["正在提交支付对账结案..."] = "Submitting payment operation resolve...",
+            ["支付对账结案已取消。"] = "Payment operation resolve cancelled.",
+            ["支付对账结案超时。"] = "Payment operation resolve timed out.",
         };
     }
 }

@@ -11,7 +11,6 @@ three-stage proxy-routing logic.  These utilities cover:
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import uuid
@@ -20,9 +19,9 @@ from typing import Any
 from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 
 
-from ..kernel.cross_process_gate import cross_process_write_lock
 from ..kernel.paths import runtime_file
-from ..proxy.entry import normalize_proxy_url, retarget_region, rotate_session
+from ..kernel.state_file import update_state_file
+from ..proxy.entry import normalize_proxy_url, rotate_session
 from ..kernel.native_loader import NATIVE_SCALAR_TYPES as _NATIVE_SCALAR_TYPES, load_native_module
 
 
@@ -43,7 +42,6 @@ _NATIVE_PP_LINK_HELPERS = load_native_module(
     "sms-payment-rs", "sms_payment_rs.pp_link_helpers", "RUST_ANYTHING_UNIT_PP_LINK_HELPERS"
 )
 _NATIVE_NORMALIZE_PROXY_TEMPLATE = getattr(_NATIVE_PP_LINK_HELPERS, "normalize_proxy_template", None)
-_NATIVE_PROXY_FOR_COUNTRY_TEMPLATE = getattr(_NATIVE_PP_LINK_HELPERS, "proxy_for_country_template", None)
 _NATIVE_IS_PAYPAL_BA_APPROVE_URL = getattr(_NATIVE_PP_LINK_HELPERS, "is_paypal_ba_approve_url", None)
 
 # ─── 常量 ────────────────────────────────────────────────────────────────────
@@ -675,31 +673,20 @@ def reserve_billing_variant(country: str, *, state_path: Any = None) -> int:
     if len(pool) <= 1:
         return 0
     path = Path(state_path) if state_path is not None else _billing_variant_state_path()
+    reserved = [0]
+
+    def advance(state: dict[str, Any]) -> None:
+        try:
+            previous = int(state.get(code, -1))
+        except (TypeError, ValueError):
+            previous = -1
+        reserved[0] = (previous + 1) % len(pool)
+        state[code] = reserved[0]
+
     try:
-        with cross_process_write_lock(path.parent / f"{path.name}.lock"):
-            state: dict[str, Any] = {}
-            try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    state = loaded
-            except (OSError, ValueError):
-                state = {}
-            try:
-                previous = int(state.get(code, -1))
-            except (TypeError, ValueError):
-                previous = -1
-            index = (previous + 1) % len(pool)
-            state[code] = index
-            temporary = path.parent / f"{path.name}.{uuid.uuid4().hex}.tmp"
-            try:
-                temporary.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
-                os.replace(temporary, path)
-            finally:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        return index
+        # ``update_state_file`` owns the cross-process lock and the atomic write.
+        update_state_file(path, advance, indent=2, sort_keys=True)
+        return reserved[0]
     except Exception:
         # GateTimeoutError (another process holds the lock), OSError (read-only
         # runtime), JSON garbage, or anything else: the identity is advisory.
@@ -736,60 +723,6 @@ def normalize_proxy_template(template: str) -> str:
     if re.match(r"^[a-zA-Z0-9.\-]+:\d+$", left) and "." in left.split(":")[0]:
         return normalize_proxy_url(f"{right}@{left}")
     return normalize_proxy_url(proxy)
-
-
-def proxy_for_country_template(template: str, country: str) -> str:
-    """Replace a proxy template's region with the requested country.
-
-    Region rewriting is delegated to the single-authority
-    :func:`proxy_entry.retarget_region` (via ``proxy_entry.normalize_proxy_url``)
-    so this helper inherits every provider template the canonical parser knows
-    — ``region-XX`` (Cliproxy), ``geo-XX`` (9http), IPWO ``custom_zone_XX`` and
-    the Kookeey ``BASE-CC-SESSION-TTL`` password shape.  It used to hard-code
-    its own ``region-[A-Za-z]{2}`` rewrite, which silently ignored every other
-    provider: the caller believed it had routed to the requested country while
-    the egress region never changed.
-
-    Two shapes stay local, because the canonical rewrite does not own them:
-
-    * the Cliproxy ``-st-<state>-city-<city>`` sticky-routing suffix, which is
-      dropped for every country except ``JP`` (elsewhere it pins the egress to
-      a stale city);
-    * the password-less ``user-XX`` fallback, reachable only when the
-      credential carries no recognisable region token at all.
-    """
-    if (
-        _NATIVE_PROXY_FOR_COUNTRY_TEMPLATE is not None
-        and isinstance(template, _NATIVE_SCALAR_TYPES)
-        and isinstance(country, _NATIVE_SCALAR_TYPES)
-    ):
-        return str(_NATIVE_PROXY_FOR_COUNTRY_TEMPLATE(template, country))
-    proxy = normalize_proxy_template(template)
-    country = str(country or "").strip().upper()
-    if not proxy or not country:
-        return proxy
-    userinfo, separator, host = proxy.rpartition("@")
-    if not separator:
-        return proxy
-
-    rewritten = retarget_region(normalize_proxy_url(proxy), country)
-    if rewritten == proxy:
-        # No provider template matched.  The ``-XX`` fallback can only fire for
-        # a password-less proxy: ``rpartition("@")`` leaves ``:password`` at the
-        # end of *userinfo*, so ``-[A-Za-z]{2}$`` never matches a credentialed
-        # one.  Returning the template untouched is the honest outcome there —
-        # there is no region token to rewrite.
-        replaced_user, count = re.subn(r"-[A-Za-z]{2}$", f"-{country}", userinfo)
-        if count != 1:
-            return proxy
-        return normalize_proxy_url(f"{replaced_user}@{host}")
-
-    if country != "JP":
-        rewritten_user, _, rewritten_host = rewritten.rpartition("@")
-        cleaned = re.sub(r"-st-[^-@]+-city-[^-@]+(?=-sid-)", "", rewritten_user, count=1)
-        if cleaned != rewritten_user:
-            return normalize_proxy_url(f"{cleaned}@{rewritten_host}")
-    return rewritten
 
 
 def rotate_proxy_session_id(proxy: str) -> str:

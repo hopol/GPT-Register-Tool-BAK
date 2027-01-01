@@ -40,6 +40,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from ..kernel.state_file import atomic_write_text
+from ..kernel.coercion import as_int as _int, as_text as _text
+
 
 LEASE_DIRNAME = "upi_lease"
 DEFAULT_TTL_SECONDS = 1800
@@ -49,17 +52,6 @@ _LOCK_TIMEOUT_SECONDS = 5.0
 
 _guard = threading.Lock()
 _holdings: dict[str, str] = {}
-
-
-def _text(value: Any) -> str:
-    return "" if value is None else str(value).strip()
-
-
-def _int(value: Any, default: int) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
 
 
 def _runtime_file(cfg: Mapping[str, Any] | None, name: str) -> Path:
@@ -143,16 +135,9 @@ def _read_holder(path: Path) -> tuple[str, float]:
 
 
 def _write_holder(path: Path, owner: str) -> None:
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        temporary.write_text(f"{owner}\n{time.time()}", encoding="utf-8")
-        os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
+    # The caller already holds the lease lock; ``atomic_write_text`` only has to
+    # make the swap atomic.
+    atomic_write_text(path, f"{owner}\n{time.time()}", locked=False)
 
 
 def holder(proxy: Any, cfg: Mapping[str, Any] | None = None) -> str:
